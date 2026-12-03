@@ -1,0 +1,19 @@
+# Secrets and local configuration
+dc
+dc.pub
+client_secret_*.json
+config.json
+portable.txt
+
+# Build outputs and SDKs
+dist/
+webview2-sdk/
+*.exe
+*.dll
+*.pdb
+
+# Runtime data and logs
+logs/
+ui_profile/
+webview2_profile/
+vfs-cache/

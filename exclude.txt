@@ -1,0 +1,9 @@
+**/node_modules/**
+**/.venv*/**
+**/venv/**
+**/.git/**
+**/.next/**
+**/__pycache__/**
+**/.tmp.driveupload/**
+Thumbs.db
+desktop.ini
