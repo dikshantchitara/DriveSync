@@ -6,9 +6,12 @@ config.json
 portable.txt
 
 # Build outputs and SDKs
-dist/
+dist/*
+!dist/DriveSync.exe
+!dist/README.txt
 webview2-sdk/
 *.exe
+!dist/DriveSync.exe
 *.dll
 *.pdb
 
