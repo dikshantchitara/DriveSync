@@ -60,7 +60,10 @@ namespace DriveSyncApp
         private static long _rateBytes = -1;
         private static DateTime _rateAt = DateTime.MinValue;
         private static double _lastCurrentSpeed;
-        private const int SkipNameCap = 300;
+        private const int SkipNameCap = 500;
+        private static long _lastSkipLogAt;
+        private static long _lastProgressLogChecks;
+        private static long _lastProgressLogTransfers;
         private const int ReviewItemCap = 8000;
         private static string SummaryPath;
         private static string SessionLogPath;
@@ -68,11 +71,34 @@ namespace DriveSyncApp
         private static string HistoryPath;
         private static Process _sideRclone;
         private static string _sideFolderKey = "";
+        private static long _sideDoneBytes;
+        private static long _sideDoneTotalBytes;
+        private static long _sideDoneTransfers;
+        private static long _sideDoneTotalTransfers;
+        private static long _sideDoneChecks;
+        private static long _sideDoneTotalChecks;
+        private static long _sideDoneErrors;
+        private static long _logFolderBytes;
+        private static long _logFolderTotalBytes;
+        private static long _logFolderTransfers;
+        private static long _logFolderTotalTransfers;
+        private static long _logFolderChecks;
+        private static long _logFolderTotalChecks;
+        private static long _logFolderErrors;
+        private static double _logFolderSpeed;
+        private static double _logFolderElapsed;
         private static Process _backupProc;
         private static long _backupBytes;
         private static long _backupTotal;
         private static double _backupSpeed;
         private static volatile bool _watchRestart;
+        private static volatile bool _userHold;
+        private static volatile bool _fatalCopyFault;
+        private static volatile bool _holdNoted;
+        private static volatile bool _announceResume;
+        private static DateTime _lastBalloonAt = DateTime.MinValue;
+        private static string _lastBalloonKey = "";
+        private static readonly object BalloonLock = new object();
         private static readonly List<FileSystemWatcher> _folderWatchers = new List<FileSystemWatcher>();
         private static System.Threading.Timer _watchTimer;
         private static readonly object PreviewLock = new object();
@@ -144,7 +170,7 @@ namespace DriveSyncApp
                 {
                     if (syncNow)
                     {
-                        PostLocal("/api/sync/start", "{\"dryRun\":false}");
+                        PostLocal("/api/sync/start", "{\"dryRun\":false,\"automatic\":true}");
                     }
                     else if (!headless && !minimized)
                     {
@@ -188,22 +214,33 @@ namespace DriveSyncApp
                 AddLog("info", "DriveSync background host started (rclone: " + _rclonePath + ")");
                 ThreadPool.QueueUserWorkItem(delegate { RefreshAccountsAndQuota(); });
                 RefreshMountProcess(true);
+                ThreadPool.QueueUserWorkItem(delegate { TryAutoMountOnLaunch(); });
 
                 if (AdoptLiveCopy())
                 {
                     AddLog("info", "Attached to the copy that was already running. It was not started again.");
+                }
+                else if (AutoStartBlocked())
+                {
+                    if (!_holdNoted)
+                    {
+                        _holdNoted = true;
+                        AddLog("info", "Staying paused until you press Resume.");
+                    }
                 }
                 else if (syncNow || (_config.resumeOnLaunch && _checkpoint.resumable && !_checkpoint.dryRun))
                 {
                     bool auto = !syncNow;
                     ThreadPool.QueueUserWorkItem(delegate {
                         Thread.Sleep(auto ? 1500 : 500);
+                        if (_shuttingDown || AutoStartBlocked()) return;
                         if (auto) AddLog("info", "Continuing the unfinished copy from " + (_checkpoint.currentLocal ?? "the last folder") + ".");
-                        StartSync(false, false);
+                        StartSync(false, false, false);
                     });
                 }
 
-                if (!headless && !minimized)
+                // A scheduled --sync-now launch stays in the tray. Closing the console keeps it closed.
+                if (!headless && !minimized && !syncNow)
                 {
                     OpenDashboard();
                 }
@@ -363,6 +400,7 @@ namespace DriveSyncApp
                 }
                 if (_dashboard.WindowState == FormWindowState.Minimized)
                     _dashboard.WindowState = FormWindowState.Normal;
+                _dashboard.ShowInTaskbar = true;
                 _dashboard.Show();
                 _dashboard.TopMost = true;
                 _dashboard.TopMost = false;
@@ -379,10 +417,15 @@ namespace DriveSyncApp
         private static void DashboardClosing(object sender, FormClosingEventArgs e)
         {
             if (_shuttingDown) return;
+            if (e.CloseReason != CloseReason.UserClosing) return;
             e.Cancel = true;
             try
             {
-                if (_dashboard != null) _dashboard.Hide();
+                if (_dashboard != null)
+                {
+                    _dashboard.ShowInTaskbar = false;
+                    _dashboard.Hide();
+                }
             }
             catch { }
         }
@@ -713,7 +756,8 @@ namespace DriveSyncApp
                             { "theme", _config.theme },
                             { "folders", _config.folders },
                             { "uploadVerb", "copy" },
-                            { "compare", string.IsNullOrEmpty(_config.compareMode) ? "size" : _config.compareMode },
+                            { "compare", NormalizeCompare(_config.compareMode) },
+                            { "compareMode", NormalizeCompare(_config.compareMode) },
                             { "driveDeletesOnSync", false },
                             { "effectiveChunkMb", EffectiveChunkMb(_config.transfers, _config.chunkSizeMb) },
                             { "bufferMb", BufferMbFor(_config.transfers) },
@@ -729,7 +773,11 @@ namespace DriveSyncApp
                             { "watchFolders", _config.watchFolders },
                             { "pipelineFolders", _config.pipelineFolders },
                             { "resumeOnLaunch", _config.resumeOnLaunch },
-                            { "minAgeMinutes", _config.minAgeMinutes }
+                            { "minAgeMinutes", _config.minAgeMinutes },
+                            { "notifyOnComplete", _config.notifyOnComplete },
+                            { "mountOnLaunch", _config.mountOnLaunch },
+                            { "mountLetter", _config.mountLetter ?? "G" },
+                            { "mountRemote", _config.mountRemote ?? "" }
                         }},
                         { "review", ReviewStateObject() },
                         { "checkpoint", CheckpointObject() },
@@ -775,22 +823,20 @@ namespace DriveSyncApp
             {
                 bool dry = GetBool(body, "dryRun", false);
                 bool fresh = GetBool(body, "fresh", false);
-                StartSync(dry, fresh);
+                bool automatic = GetBool(body, "automatic", false);
+                if (automatic && AutoStartBlocked())
+                {
+                    WriteJson(res, 200, new Dictionary<string, object> { { "ok", true }, { "started", false } });
+                    return;
+                }
+                StartSync(dry, fresh, !automatic);
                 WriteJson(res, 200, new Dictionary<string, object> { { "ok", true } });
                 return;
             }
 
             if (path == "/api/sync/retry-failed" || path == "/api/sync/retry-files")
             {
-                var paths = new List<string>();
-                object rawPaths;
-                if (body.TryGetValue("paths", out rawPaths) && rawPaths is System.Collections.ArrayList)
-                {
-                    foreach (object item in (System.Collections.ArrayList)rawPaths)
-                    {
-                        if (item != null) paths.Add(Convert.ToString(item));
-                    }
-                }
+                var paths = ReadStringList(body, "paths");
                 string err;
                 int started;
                 if (!StartReupload(paths, out started, out err))
@@ -952,17 +998,33 @@ namespace DriveSyncApp
                     _config.pacerMinSleepMs = Clamp(GetInt(body, "pacerMinSleepMs", 10), 1, 1000);
                     _config.tpsLimit = Clamp(GetInt(body, "tpsLimit", 0), 0, 100);
                     _config.orderBy = NormalizeOrderBy(GetStr(body, "orderBy", _config.orderBy));
-                    _config.compareMode = NormalizeCompare(GetStr(body, "compareMode", _config.compareMode));
+                    string prevCompare = NormalizeCompare(_config.compareMode);
+                    string nextCompare = NormalizeCompare(GetStr(body, "compareMode", GetStr(body, "compare", _config.compareMode)));
+                    _config.compareMode = nextCompare;
+                    if (!string.Equals(prevCompare, nextCompare, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (_sync.running && !_stopRequested && !_userHold)
+                        {
+                            _watchRestart = true;
+                        }
+                        else if (_checkpoint != null && _checkpoint.resumable && _checkpoint.done != null)
+                        {
+                            _checkpoint.done.Clear();
+                            SaveCheckpointUnsafe();
+                        }
+                    }
                     _config.bwlimitMb = Clamp(GetInt(body, "bwlimitMb", _config.bwlimitMb), 0, 1024);
                     _config.quietHours = GetBool(body, "quietHours", _config.quietHours);
                     _config.quietStartHour = Clamp(GetInt(body, "quietStartHour", _config.quietStartHour), 0, 23);
                     _config.quietEndHour = Clamp(GetInt(body, "quietEndHour", _config.quietEndHour), 0, 23);
                     _config.quietBwlimitMb = Clamp(GetInt(body, "quietBwlimitMb", _config.quietBwlimitMb), 0, 1024);
                     _config.pauseOnMetered = GetBool(body, "pauseOnMetered", _config.pauseOnMetered);
-                    _config.verboseSkips = GetBool(body, "verboseSkips", _config.verboseSkips);
+                    // Always capture skipped file names for the Already on Drive panel.
+                    _config.verboseSkips = true;
                     _config.watchFolders = GetBool(body, "watchFolders", _config.watchFolders);
                     _config.pipelineFolders = GetBool(body, "pipelineFolders", _config.pipelineFolders);
                     if (body.ContainsKey("resumeOnLaunch")) _config.resumeOnLaunch = GetBool(body, "resumeOnLaunch", true);
+                    _config.notifyOnComplete = GetBool(body, "notifyOnComplete", _config.notifyOnComplete);
                     _config.minAgeMinutes = Clamp(GetInt(body, "minAgeMinutes", _config.minAgeMinutes), 0, 1440);
                     SaveConfig();
                     ApplyLiveTransfers(_config.transfers, _config.checkers);
@@ -1047,19 +1109,25 @@ namespace DriveSyncApp
 
             if (path == "/api/review/delete")
             {
-                object rawPaths;
-                var requested = new List<string>();
-                if (body.TryGetValue("paths", out rawPaths) && rawPaths is System.Collections.ArrayList)
-                {
-                    foreach (object item in (System.Collections.ArrayList)rawPaths)
-                    {
-                        if (item != null) requested.Add(Convert.ToString(item));
-                    }
-                }
+                var requested = ReadStringList(body, "paths");
                 int confirm = GetInt(body, "confirmCount", -1);
                 string err;
                 int accepted;
                 if (!TryBeginReviewDelete(requested, confirm, out accepted, out err))
+                {
+                    WriteJson(res, 400, new Dictionary<string, object> { { "ok", false }, { "error", err } });
+                    return;
+                }
+                WriteJson(res, 200, new Dictionary<string, object> { { "ok", true }, { "started", true }, { "count", accepted } });
+                return;
+            }
+
+            if (path == "/api/review/restore")
+            {
+                var requested = ReadStringList(body, "paths");
+                string err;
+                int accepted;
+                if (!TryBeginReviewRestore(requested, out accepted, out err))
                 {
                     WriteJson(res, 400, new Dictionary<string, object> { { "ok", false }, { "error", err } });
                     return;
@@ -1097,15 +1165,40 @@ namespace DriveSyncApp
             if (path == "/api/drive/mount")
             {
                 bool on = GetBool(body, "enabled", false);
-                string letter = GetStr(body, "letter", "G").Trim();
-                string remoteSub = GetStr(body, "remotePath", "").Trim();
+                string letter = GetStr(body, "letter", "G").Trim().ToUpperInvariant();
+                string remoteSub = GetStr(body, "remotePath", "").Replace('\\', '/').Trim().Trim('/');
                 string err = on ? TryStartMount(letter, remoteSub) : TryStopMount();
                 if (!string.IsNullOrEmpty(err))
                 {
                     WriteJson(res, 409, new Dictionary<string, object> { { "ok", false }, { "error", err }, { "mount", MountStateObject() } });
                     return;
                 }
+                if (on && letter.Length == 1 && letter[0] >= 'D' && letter[0] <= 'Z')
+                {
+                    lock (StateLock)
+                    {
+                        _config.mountLetter = letter;
+                        _config.mountRemote = remoteSub;
+                        SaveConfig();
+                    }
+                }
                 WriteJson(res, 200, new Dictionary<string, object> { { "ok", true }, { "status", _mountStatus ?? "" }, { "mount", MountStateObject() } });
+                return;
+            }
+
+            if (path == "/api/drive/mount-prefs")
+            {
+                bool autoMount = GetBool(body, "mountOnLaunch", false);
+                string letter = GetStr(body, "letter", "").Trim().ToUpperInvariant();
+                string remoteSub = GetStr(body, "remotePath", "").Replace('\\', '/').Trim().Trim('/');
+                lock (StateLock)
+                {
+                    _config.mountOnLaunch = autoMount;
+                    if (letter.Length == 1 && letter[0] >= 'D' && letter[0] <= 'Z') _config.mountLetter = letter;
+                    if (body.ContainsKey("remotePath")) _config.mountRemote = remoteSub;
+                    SaveConfig();
+                }
+                WriteJson(res, 200, new Dictionary<string, object> { { "ok", true }, { "mountOnLaunch", autoMount }, { "mount", MountStateObject() } });
                 return;
             }
 
@@ -1355,7 +1448,7 @@ namespace DriveSyncApp
             {
                 _sync.running = true;
                 _sync.uploadVerb = "copy";
-                _sync.compare = (_config.compareMode == "modtime") ? "size+modtime" : "size-only";
+                _sync.compare = CompareLabel();
                 _sync.lastStatus = "Attached to the copy that was already running.";
             }
             var thread = new Thread((ThreadStart)WatchAdoptedRclone);
@@ -1473,11 +1566,37 @@ namespace DriveSyncApp
             StartSync(dryRun, false);
         }
 
-        private static void StartSync(bool dryRun, bool fresh)
+        private static void StartSync(bool dryRun, bool fresh, bool userInitiated = true)
         {
+            if (!userInitiated && AutoStartBlocked())
+            {
+                if (!_holdNoted)
+                {
+                    _holdNoted = true;
+                    AddLog("info", "Staying paused until you press Resume.");
+                }
+                return;
+            }
             lock (StateLock)
             {
                 if (_sync.running) return;
+                if (userInitiated)
+                {
+                    _userHold = false;
+                    _holdNoted = false;
+                    if (_checkpoint != null)
+                    {
+                        _checkpoint.userHold = false;
+                        if (string.Equals(_checkpoint.reason, "user", StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(_checkpoint.reason, "error", StringComparison.OrdinalIgnoreCase))
+                        {
+                            _checkpoint.reason = "";
+                        }
+                        SaveCheckpointUnsafe();
+                    }
+                }
+                _announceResume = userInitiated;
+                _fatalCopyFault = false;
                 _stopRequested = false;
                 _haltForError = false;
                 _pauseReason = "";
@@ -1501,12 +1620,17 @@ namespace DriveSyncApp
                 long keepSkipListed = _resumeThisRun ? _checkpoint.skippedListed : 0;
                 var keepSkips = _resumeThisRun && _checkpoint.skippedFiles != null
                     ? new List<string>(_checkpoint.skippedFiles) : new List<string>();
+                long keepUploadedListed = _resumeThisRun ? _checkpoint.uploadedListed : 0;
+                var keepUploaded = _resumeThisRun && _checkpoint.uploadedFiles != null
+                    ? new List<string>(_checkpoint.uploadedFiles) : new List<string>();
 
                 _sync = new SyncStatus();
                 _sync.running = true;
                 _sync.dryRun = dryRun;
                 _sync.uploadVerb = "copy";
-                _sync.compare = (_config.compareMode == "modtime") ? "size+modtime" : "size-only";
+                _config.compareMode = NormalizeCompare(_config.compareMode);
+                _config.verboseSkips = true;
+                _sync.compare = CompareLabel();
                 _sync.parallelism = _config.transfers;
                 _sync.effectiveChunkMb = EffectiveChunkMb(_config.transfers, _config.chunkSizeMb);
                 _sync.resumedRun = _resumeThisRun;
@@ -1518,6 +1642,8 @@ namespace DriveSyncApp
                 _sync.skippedBytes = keepSkipBytes;
                 _sync.skippedListed = keepSkipListed;
                 _sync.skippedFiles = keepSkips;
+                _sync.uploadedListed = keepUploadedListed;
+                _sync.uploadedFiles = keepUploaded;
                 _sync.failedFiles = _checkpoint.failedFiles == null ? new List<string>() : new List<string>(_checkpoint.failedFiles);
                 if (_resumeThisRun)
                 {
@@ -1525,11 +1651,16 @@ namespace DriveSyncApp
                 }
                 else
                 {
-                    _sync.lastStatus = dryRun ? "Starting dry run (copy, size-only)..." : "Starting one-way copy...";
+                    _sync.lastStatus = dryRun ? ("Starting dry run (copy, " + _sync.compare + ")...") : ("Starting one-way copy (" + _sync.compare + ")...");
                 }
+                _sideDoneBytes = 0; _sideDoneTotalBytes = 0; _sideDoneTransfers = 0; _sideDoneTotalTransfers = 0;
+                _sideDoneChecks = 0; _sideDoneTotalChecks = 0; _sideDoneErrors = 0;
                 _rateBytes = -1;
                 _rateAt = DateTime.MinValue;
                 _lastCurrentSpeed = 0;
+                _lastSkipLogAt = 0;
+                _lastProgressLogChecks = -1;
+                _lastProgressLogTransfers = -1;
             }
             if (!_resumeThisRun)
             {
@@ -1557,7 +1688,7 @@ namespace DriveSyncApp
                 {
                     if (string.Equals(f.localPath, localPath, StringComparison.OrdinalIgnoreCase))
                     {
-                        kept.Add(new FolderMapping { enabled = true, localPath = f.localPath, remotePath = f.remotePath });
+                        kept.Add(new FolderMapping { enabled = true, localPath = f.localPath, remotePath = f.remotePath, archiveUpload = f.archiveUpload });
                     }
                 }
                 if (kept.Count == 0) return "That folder is not in the mapped list.";
@@ -2075,20 +2206,50 @@ namespace DriveSyncApp
 
         private static Dictionary<string, object> MountStateObject()
         {
+            string defLetter, defRemote;
+            lock (StateLock)
+            {
+                defLetter = string.IsNullOrEmpty(_config.mountLetter) ? "G" : _config.mountLetter;
+                defRemote = _config.mountRemote ?? "";
+            }
             lock (MountLock)
             {
                 bool running = _mountProcess != null && !_mountProcess.HasExited;
-                string letter = string.IsNullOrEmpty(_mountLetter) ? "G" : _mountLetter;
+                string letter = running && !string.IsNullOrEmpty(_mountLetter)
+                    ? _mountLetter
+                    : (string.IsNullOrEmpty(_mountLetter) ? defLetter : _mountLetter);
+                string remotePath = running ? (_mountRemote ?? "") : (string.IsNullOrEmpty(_mountRemote) ? defRemote : _mountRemote);
                 return new Dictionary<string, object> {
                     { "running", running },
                     { "letter", letter },
-                    { "remotePath", _mountRemote ?? "" },
+                    { "remotePath", remotePath },
                     { "status", _mountStatus ?? "" },
                     { "error", _mountError },
                     { "winfspInstalled", WinFspInstalled() },
                     { "cacheBytes", VfsCacheBytes() }
                 };
             }
+        }
+
+        private static void TryAutoMountOnLaunch()
+        {
+            bool shouldMount;
+            string letter, remoteSub;
+            lock (StateLock)
+            {
+                shouldMount = _config.mountOnLaunch;
+                letter = string.IsNullOrEmpty(_config.mountLetter) ? "G" : _config.mountLetter;
+                remoteSub = _config.mountRemote ?? "";
+            }
+            if (!shouldMount || !WinFspInstalled()) return;
+            RefreshMountProcess(true);
+            lock (MountLock)
+            {
+                if (_mountProcess != null && !_mountProcess.HasExited) return;
+            }
+            string err = TryStartMount(letter, remoteSub);
+            if (!string.IsNullOrEmpty(err)) AddLog("notice", "Auto-mount skipped: " + err);
+            else AddLog("info", "Auto-mounted Google Drive as " + letter + ":.");
         }
 
         private static bool TryParseMountCommandLine(string cmd, out string letter, out string remoteSub, out string sourceLabel)
@@ -2394,10 +2555,67 @@ namespace DriveSyncApp
             return StartReupload(null, out started, out err);
         }
 
+        private static bool AutoStartBlocked()
+        {
+            if (_shuttingDown || _userHold) return true;
+            SyncCheckpoint c = _checkpoint;
+            if (c == null) return false;
+            if (c.userHold) return true;
+            if (!c.resumable) return false;
+            string reason = c.reason ?? "";
+            return string.Equals(reason, "user", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(reason, "error", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static void RememberUserHold()
+        {
+            lock (StateLock)
+            {
+                if (_checkpoint == null) _checkpoint = new SyncCheckpoint();
+                _checkpoint.userHold = true;
+                if (_sync.running || _checkpoint.resumable)
+                {
+                    _checkpoint.reason = "user";
+                    _checkpoint.phase = "paused";
+                    _checkpoint.resumable = true;
+                }
+                SaveCheckpointUnsafe();
+            }
+        }
+
+        private static bool IsFatalCopyFault(string msg)
+        {
+            if (string.IsNullOrEmpty(msg)) return false;
+            return msg.IndexOf("invalid_grant", StringComparison.OrdinalIgnoreCase) >= 0
+                || msg.IndexOf("token expired", StringComparison.OrdinalIgnoreCase) >= 0
+                || msg.IndexOf("invalid_client", StringComparison.OrdinalIgnoreCase) >= 0
+                || msg.IndexOf("unauthorized_client", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         private static void StopSync()
         {
+            if (!_shuttingDown)
+            {
+                _userHold = true;
+                _holdNoted = true;
+                _pauseReason = "user";
+                _watchRestart = false;
+                _stopRequested = true;
+                try
+                {
+                    if (_watchTimer != null) { _watchTimer.Dispose(); _watchTimer = null; }
+                }
+                catch { }
+                RememberUserHold();
+            }
+            if (!_sync.running && !_sync.waitingNetwork)
+            {
+                UpdateTrayText("DriveSync: Paused");
+                return;
+            }
             if (string.IsNullOrEmpty(_pauseReason)) _pauseReason = "user";
             _stopRequested = true;
+            _watchRestart = false;
             PostRcQuit();
             try
             {
@@ -2535,7 +2753,8 @@ namespace DriveSyncApp
                     if (!DoneContains(FolderKey(enabledFolders[i]))) { startIdx = i; break; }
                 }
                 AddLog("info", "Resuming copy. " + startIdx + " folder(s) already finished. Continuing at folder " + Math.Min(startIdx + 1, enabledFolders.Count) + " of " + enabledFolders.Count + ".");
-                Balloon("DriveSync", "Resuming the unfinished copy. Finished folders are not started again.");
+                if (_announceResume) MaybeNotifyBalloon("DriveSync", "Resuming the unfinished copy. Finished folders are not started again.");
+                _announceResume = false;
             }
             else if (_trackCheckpoint)
             {
@@ -2589,6 +2808,7 @@ namespace DriveSyncApp
                     int attempt = 0;
                     while (!folderDone && !_stopRequested && !_shuttingDown)
                     {
+                    _fatalCopyFault = false;
                     attempt++;
                     if (!WaitUntilOnline(fm.localPath, idx, enabledFolders.Count)) break;
 
@@ -2607,8 +2827,8 @@ namespace DriveSyncApp
                     long logOffset = File.Exists(logFile) ? new FileInfo(logFile).Length : 0;
 
                     // Always `copy`, never `sync`: rclone sync would delete Drive files that are gone locally.
-                    // --size-only: same relative path and same size means already on Drive (skip). A different
-                    // size is a real change and is uploaded. Do not pass --ignore-existing (that would skip updates).
+                    // Compare mode uses CompareArg(): size+modtime (default), --checksum (MD5), or --size-only.
+                    // Do not pass --ignore-existing (that would skip updates).
                     // Drive does not support multi-thread uploads (rclone: "multithread writing not supported"),
                     // so --multi-thread-streams is intentionally omitted.
                     // RAM: each transfer buffers one --drive-chunk-size plus --buffer-size 16M.
@@ -2623,6 +2843,8 @@ namespace DriveSyncApp
                     psi.RedirectStandardOutput = true;
 
                     long folderBytes = 0, folderTotalBytes = 0, folderTransfers = 0, folderTotalTransfers = 0, folderChecks = 0, folderTotalChecks = 0, folderErrors = 0;
+                    _logFolderBytes = 0; _logFolderTotalBytes = 0; _logFolderTransfers = 0; _logFolderTotalTransfers = 0;
+                    _logFolderChecks = 0; _logFolderTotalChecks = 0; _logFolderErrors = 0; _logFolderSpeed = 0; _logFolderElapsed = 0;
 
                     using (var proc = Process.Start(psi))
                     {
@@ -2664,20 +2886,20 @@ namespace DriveSyncApp
 
                                 var trList = ParseTransferring(stats);
                                 var chkList = ParseChecking(stats);
-                                long sessionBytes = baseBytes + folderBytes;
+                                long sessionBytes = baseBytes + _sideDoneBytes + folderBytes;
                                 double current = UpdateCurrentSpeed(sessionBytes);
 
                                 lock (StateLock)
                                 {
                                     _sync.bytes = sessionBytes;
-                                    _sync.totalBytes = baseTotalBytes + folderTotalBytes;
-                                    _sync.transfers = baseTransfers + folderTransfers;
-                                    _sync.totalTransfers = baseTotalTransfers + folderTotalTransfers;
-                                    _sync.checks = baseChecks + folderChecks;
-                                    _sync.totalChecks = baseTotalChecks + folderTotalChecks;
+                                    _sync.totalBytes = baseTotalBytes + _sideDoneTotalBytes + folderTotalBytes;
+                                    _sync.transfers = baseTransfers + _sideDoneTransfers + folderTransfers;
+                                    _sync.totalTransfers = baseTotalTransfers + _sideDoneTotalTransfers + folderTotalTransfers;
+                                    _sync.checks = baseChecks + _sideDoneChecks + folderChecks;
+                                    _sync.totalChecks = baseTotalChecks + _sideDoneTotalChecks + folderTotalChecks;
                                     // rclone "checks" counts unchanged files. It does not include "transfers".
                                     _sync.skipped = _sync.checks;
-                                    _sync.errors = baseErrors + folderErrors;
+                                    _sync.errors = baseErrors + _sideDoneErrors + folderErrors;
                                     _sync.speed = speed;
                                     _sync.averageSpeed = speed;
                                     _sync.currentSpeed = current;
@@ -2698,6 +2920,11 @@ namespace DriveSyncApp
                                     }
                                 }
 
+                                if (progressTick == 1 || (progressTick % 4) == 0)
+                                {
+                                    LogCompareProgress(fm.localPath, chkList, trList, baseChecks + _sideDoneChecks + folderChecks, baseTransfers + _sideDoneTransfers + folderTransfers);
+                                }
+
                                 double pct = (_sync.totalBytes > 0) ? Math.Min(100, (_sync.bytes * 100.0) / _sync.totalBytes) : 0;
                                 UpdateTrayText(string.Format("DriveSync: {0:0.0}% ({1}/s)", pct, FormatBytesShort(current > 0 ? current : speed)));
                             }
@@ -2706,6 +2933,26 @@ namespace DriveSyncApp
 
                         proc.WaitForExit();
                         TailJsonLog(logFile, logOffset, fm.localPath);
+                        if (_logFolderBytes > folderBytes) folderBytes = _logFolderBytes;
+                        if (_logFolderTotalBytes > folderTotalBytes) folderTotalBytes = _logFolderTotalBytes;
+                        if (_logFolderTransfers > folderTransfers) folderTransfers = _logFolderTransfers;
+                        if (_logFolderTotalTransfers > folderTotalTransfers) folderTotalTransfers = _logFolderTotalTransfers;
+                        if (_logFolderChecks > folderChecks) folderChecks = _logFolderChecks;
+                        if (_logFolderTotalChecks > folderTotalChecks) folderTotalChecks = _logFolderTotalChecks;
+                        if (_logFolderErrors > folderErrors) folderErrors = _logFolderErrors;
+                        lock (StateLock)
+                        {
+                            _sync.bytes = baseBytes + _sideDoneBytes + folderBytes;
+                            _sync.totalBytes = baseTotalBytes + _sideDoneTotalBytes + folderTotalBytes;
+                            _sync.transfers = baseTransfers + _sideDoneTransfers + folderTransfers;
+                            _sync.totalTransfers = baseTotalTransfers + _sideDoneTotalTransfers + folderTotalTransfers;
+                            _sync.checks = baseChecks + _sideDoneChecks + folderChecks;
+                            _sync.totalChecks = baseTotalChecks + _sideDoneTotalChecks + folderTotalChecks;
+                            _sync.skipped = _sync.checks;
+                            _sync.errors = baseErrors + _sideDoneErrors + folderErrors;
+                            if (_logFolderElapsed > _sync.elapsedTime) _sync.elapsedTime = _logFolderElapsed;
+                            if (_logFolderSpeed > 0 && _sync.averageSpeed <= 0) _sync.averageSpeed = _logFolderSpeed;
+                        }
                         int exitCode = proc.ExitCode;
                         _activeRclone = null;
                         if (exitCode == 0 && !_stopRequested && !_shuttingDown)
@@ -2717,13 +2964,19 @@ namespace DriveSyncApp
                         else if (!_stopRequested && !_shuttingDown)
                         {
                             if (folderErrors == 0) folderErrors = 1;
+                            bool giveUp = _fatalCopyFault || attempt >= 6;
                             AddLog("error", "Folder " + fm.localPath + " stopped with rclone exit code " + exitCode + " (attempt " + attempt + " of 6).");
-                            if (attempt >= 6)
+                            if (giveUp)
                             {
                                 _haltForError = true;
                                 _pauseReason = "error";
                                 _stopRequested = true;
-                                AddLog("notice", "Paused on " + fm.localPath + ". Resume continues at this folder. Earlier folders stay finished.");
+                                _userHold = true;
+                                _watchRestart = false;
+                                if (_fatalCopyFault)
+                                    AddLog("notice", "Paused because Google sign-in needs to be refreshed. It stays paused until you press Resume.");
+                                else
+                                    AddLog("notice", "Paused on " + fm.localPath + ". It stays paused until you press Resume. Earlier folders stay finished.");
                             }
                         }
                     }
@@ -2790,14 +3043,17 @@ namespace DriveSyncApp
                     else if (_stopRequested || _shuttingDown || !allDone)
                     {
                         _sync.lastCompleted = false;
-                        string why = _shuttingDown ? "shutdown" : (_haltForError ? "error" : (_pauseReason == "network" ? "network" : "user"));
+                        string why = _userHold ? "user" : (_shuttingDown ? "shutdown" : (_haltForError ? "error" : (_pauseReason == "network" ? "network" : "user")));
                         string place = _sync.currentLocal;
                         if (string.IsNullOrEmpty(place) && enabledFolders.Count > 0)
                         {
                             int at = Math.Max(0, Math.Min(_activeFolderIndex, enabledFolders.Count - 1));
                             place = enabledFolders[at].localPath;
                         }
-                        _sync.lastStatus = "Paused at " + place + ". Resume continues here. Finished folders are not copied again. " + _sync.summaryText;
+                        if (why == "user" || why == "error")
+                            _sync.lastStatus = "Paused at " + place + ". It stays paused until you press Resume. Finished folders are not copied again. " + _sync.summaryText;
+                        else
+                            _sync.lastStatus = "Paused at " + place + ". Resume continues here. Finished folders are not copied again. " + _sync.summaryText;
                         if (_trackCheckpoint) MarkPaused(why, place);
                     }
                     else
@@ -2813,17 +3069,19 @@ namespace DriveSyncApp
                     if (_trackCheckpoint && !dryRun) PushHistory(_sync.lastCompleted ? "completed" : "paused", _sync.lastStatus, _sync.resumedRun);
                 }
                 AddLog("info", _sync.lastStatus);
-                if (_sync.lastCompleted) Balloon("DriveSync", "Copy finished. " + _sync.summaryText);
-                else Balloon("DriveSync", "Copy paused. Resume continues where it left off.");
+                bool restartLater = _watchRestart && _sync.lastCompleted && !_stopRequested && !_userHold && !_shuttingDown && !dryRun && _config.watchFolders;
+                _watchRestart = false;
+                if (_sync.lastCompleted) MaybeNotifyBalloon("DriveSync", "Copy finished. " + _sync.summaryText);
+                else if (!restartLater) MaybeNotifyBalloon("DriveSync", "Copy paused. It stays paused until you press Resume.");
                 UpdateTrayText("DriveSync: " + (_sync.lastCompleted ? "Idle" : "Paused"));
                 RefreshAccountsAndQuota();
-                if (_watchRestart && !_stopRequested && !_shuttingDown && !dryRun && _config.watchFolders)
+                if (restartLater)
                 {
-                    _watchRestart = false;
                     ThreadPool.QueueUserWorkItem(delegate
                     {
                         Thread.Sleep(2000);
-                        if (!_shuttingDown) StartSync(false, false);
+                        if (_shuttingDown || _stopRequested || AutoStartBlocked()) return;
+                        StartSync(false, false, false);
                     });
                 }
             }
@@ -2854,7 +3112,7 @@ namespace DriveSyncApp
                         ? "This network is metered. The copy stays paused until an unmetered connection is available."
                         : "Network is down. The copy stays on " + place + " and continues when the connection returns.";
                     AddLog("notice", why);
-                    Balloon("DriveSync", metered ? "Paused on a metered network." : "Network is down. The copy will continue at " + place + ".");
+                    MaybeNotifyBalloon("DriveSync", metered ? "Paused on a metered network." : "Network is down. The copy will continue at " + place + ".");
                 }
                 lock (StateLock)
                 {
@@ -2928,14 +3186,29 @@ namespace DriveSyncApp
             }
         }
 
+        private static void MarkSideFolderDone(string key)
+        {
+            if (!_trackCheckpoint) return;
+            lock (StateLock)
+            {
+                if (_checkpoint.done == null) _checkpoint.done = new List<string>();
+                if (!DoneContains(key)) _checkpoint.done.Add(key);
+                SaveCheckpointUnsafe();
+            }
+        }
+
         private static void MarkPaused(string reason, string place)
         {
             if (_checkpoint == null) _checkpoint = new SyncCheckpoint();
             _checkpoint.resumable = true;
             _checkpoint.phase = reason == "shutdown" ? "interrupted" : "paused";
             _checkpoint.reason = reason ?? "user";
+            bool hold = reason == "user" || reason == "error";
+            _checkpoint.userHold = hold;
+            if (hold) _userHold = true;
             _checkpoint.folderIndex = _activeFolderIndex;
             _checkpoint.currentLocal = place ?? _checkpoint.currentLocal;
+            if (!string.IsNullOrEmpty(_sync.currentRemote)) _checkpoint.currentRemote = _sync.currentRemote;
             _checkpoint.statusText = _sync.lastStatus;
             _checkpoint.bytes = _sync.bytes;
             _checkpoint.transfers = _sync.transfers;
@@ -2944,6 +3217,8 @@ namespace DriveSyncApp
             _checkpoint.skippedBytes = _sync.skippedBytes;
             _checkpoint.skippedListed = _sync.skippedListed;
             _checkpoint.skippedFiles = _sync.skippedFiles == null ? new List<string>() : new List<string>(_sync.skippedFiles);
+            _checkpoint.uploadedListed = _sync.uploadedListed;
+            _checkpoint.uploadedFiles = _sync.uploadedFiles == null ? new List<string>() : new List<string>(_sync.uploadedFiles);
             SaveCheckpointUnsafe();
         }
 
@@ -2953,6 +3228,8 @@ namespace DriveSyncApp
             _checkpoint.resumable = false;
             _checkpoint.phase = "complete";
             _checkpoint.reason = "";
+            _checkpoint.userHold = false;
+            _userHold = false;
             _checkpoint.statusText = _sync.lastStatus;
             _checkpoint.bytes = _sync.bytes;
             _checkpoint.transfers = _sync.transfers;
@@ -2966,6 +3243,7 @@ namespace DriveSyncApp
             _checkpoint = new SyncCheckpoint();
             _checkpoint.phase = "complete";
             _checkpoint.resumable = false;
+            _checkpoint.userHold = false;
             SaveCheckpointUnsafe();
         }
 
@@ -2995,6 +3273,7 @@ namespace DriveSyncApp
                 if (c.order == null) c.order = new List<string>();
                 if (c.skippedFiles == null) c.skippedFiles = new List<string>();
                 if (c.failedFiles == null) c.failedFiles = new List<string>();
+                if (c.uploadedFiles == null) c.uploadedFiles = new List<string>();
                 if (c.phase == "running")
                 {
                     c.phase = "interrupted";
@@ -3005,11 +3284,22 @@ namespace DriveSyncApp
                 if (c.phase == "paused" || c.phase == "interrupted") c.resumable = true;
                 if (c.phase == "complete") c.resumable = false;
                 _checkpoint = c;
+                _userHold = c.userHold
+                    || string.Equals(c.reason, "user", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(c.reason, "error", StringComparison.OrdinalIgnoreCase);
                 if (c.resumable)
                 {
-                    _sync.lastStatus = string.IsNullOrEmpty(c.statusText)
-                        ? ("Paused at " + c.currentLocal + ". Resume continues here.")
-                        : c.statusText;
+                    if (_userHold)
+                    {
+                        string place = string.IsNullOrEmpty(c.currentLocal) ? "the last folder" : c.currentLocal;
+                        _sync.lastStatus = "Paused at " + place + ". It stays paused until you press Resume.";
+                    }
+                    else
+                    {
+                        _sync.lastStatus = string.IsNullOrEmpty(c.statusText)
+                            ? ("Paused at " + c.currentLocal + ". Resume continues here.")
+                            : c.statusText;
+                    }
                     _sync.summaryReady = true;
                     _sync.summaryStopped = true;
                     _sync.summaryText = _sync.lastStatus;
@@ -3110,13 +3400,23 @@ namespace DriveSyncApp
         {
             _shuttingDown = true;
             _stopRequested = true;
-            _pauseReason = "shutdown";
+            _watchRestart = false;
+            if (!_userHold) _pauseReason = "shutdown";
             lock (StateLock)
             {
-                if (_sync.running && _trackCheckpoint)
+                if (_userHold && _checkpoint != null)
+                {
+                    _checkpoint.userHold = true;
+                    _checkpoint.reason = "user";
+                    _checkpoint.phase = "paused";
+                    _checkpoint.resumable = true;
+                    SaveCheckpointUnsafe();
+                }
+                else if (_sync.running && _trackCheckpoint)
                 {
                     _checkpoint.phase = "interrupted";
                     _checkpoint.reason = "shutdown";
+                    _checkpoint.userHold = false;
                     _checkpoint.resumable = true;
                     _checkpoint.folderIndex = _activeFolderIndex;
                     if (string.IsNullOrEmpty(_checkpoint.currentLocal)) _checkpoint.currentLocal = _sync.currentLocal;
@@ -3129,6 +3429,23 @@ namespace DriveSyncApp
                 }
             }
             PostRcQuit();
+        }
+
+        private static void MaybeNotifyBalloon(string title, string text)
+        {
+            bool enabled;
+            lock (StateLock) { enabled = _config.notifyOnComplete; }
+            if (!enabled || string.IsNullOrEmpty(text)) return;
+            string key = (title ?? "") + "\n" + text;
+            lock (BalloonLock)
+            {
+                DateTime now = DateTime.UtcNow;
+                if ((now - _lastBalloonAt).TotalSeconds < 60) return;
+                if (string.Equals(key, _lastBalloonKey, StringComparison.Ordinal) && (now - _lastBalloonAt).TotalSeconds < 180) return;
+                _lastBalloonKey = key;
+                _lastBalloonAt = now;
+            }
+            Balloon(title, text);
         }
 
         private static void Balloon(string title, string text)
@@ -3251,6 +3568,75 @@ namespace DriveSyncApp
             return text;
         }
 
+        private static void ConsumeSideFolderLog(string path, string folderLabel)
+        {
+            if (!File.Exists(path)) return;
+            long bytes = 0, totalBytes = 0, transfers = 0, totalTransfers = 0, checks = 0, totalChecks = 0, errors = 0;
+            try
+            {
+                foreach (string raw in File.ReadAllLines(path, Encoding.UTF8))
+                {
+                    if (string.IsNullOrWhiteSpace(raw)) continue;
+                    try
+                    {
+                        var m = Json.Deserialize<Dictionary<string, object>>(raw);
+                        if (m == null) continue;
+                        object statsObj;
+                        if (m.TryGetValue("stats", out statsObj) && statsObj is Dictionary<string, object>)
+                        {
+                            var st = (Dictionary<string, object>)statsObj;
+                            bytes = Math.Max(bytes, GetLong(st, "bytes"));
+                            totalBytes = Math.Max(totalBytes, GetLong(st, "totalBytes"));
+                            transfers = Math.Max(transfers, GetLong(st, "transfers"));
+                            totalTransfers = Math.Max(totalTransfers, GetLong(st, "totalTransfers"));
+                            checks = Math.Max(checks, GetLong(st, "checks"));
+                            totalChecks = Math.Max(totalChecks, GetLong(st, "totalChecks"));
+                            errors = Math.Max(errors, GetLong(st, "errors"));
+                        }
+                        string lvl = GetStr(m, "level", "info").ToLowerInvariant();
+                        string msg = GetStr(m, "msg", "").Trim();
+                        string obj = GetStr(m, "object", "").Trim();
+                        if (lvl == "debug")
+                        {
+                            if (msg.IndexOf("Unchanged skipping", StringComparison.OrdinalIgnoreCase) >= 0)
+                                RecordSkip(string.IsNullOrEmpty(obj) ? msg : obj, folderLabel);
+                        }
+                        else if (lvl == "notice" && msg.IndexOf("Skipped copy as --dry-run is set", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            RecordUpload(obj, "Pending", GetLong(m, "size"), folderLabel);
+                        }
+                        else if (msg.StartsWith("Copied", StringComparison.OrdinalIgnoreCase) || msg.IndexOf("Copied (", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            string tag = msg.IndexOf("replaced", StringComparison.OrdinalIgnoreCase) >= 0 ? "Updated" : "New";
+                            string reason = msg.IndexOf("replaced", StringComparison.OrdinalIgnoreCase) >= 0 ? "changed — uploading update" : "new file — uploading";
+                            RecordUpload(obj, tag, GetLong(m, "size"), folderLabel);
+                            AddLog("upload", string.IsNullOrEmpty(obj) ? ("Uploading (" + reason + ")") : ("Uploading (" + reason + "): " + obj));
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            lock (StateLock)
+            {
+                _sideDoneBytes += bytes;
+                _sideDoneTotalBytes += totalBytes;
+                _sideDoneTransfers += transfers;
+                _sideDoneTotalTransfers += totalTransfers;
+                _sideDoneChecks += checks;
+                _sideDoneTotalChecks += totalChecks;
+                _sideDoneErrors += errors;
+                _sync.bytes += bytes;
+                _sync.totalBytes += totalBytes;
+                _sync.transfers += transfers;
+                _sync.totalTransfers += totalTransfers;
+                _sync.checks += checks;
+                _sync.totalChecks += totalChecks;
+                _sync.skipped = _sync.checks;
+                _sync.errors += errors;
+            }
+        }
+
         private static void ParseAndAppendRcloneLog(string line, string folderLabel)
         {
             if (string.IsNullOrWhiteSpace(line)) return;
@@ -3258,6 +3644,20 @@ namespace DriveSyncApp
             {
                 var m = Json.Deserialize<Dictionary<string, object>>(line);
                 if (m == null) return;
+                object statsObj;
+                if (m.TryGetValue("stats", out statsObj) && statsObj is Dictionary<string, object>)
+                {
+                    var st = (Dictionary<string, object>)statsObj;
+                    _logFolderBytes = Math.Max(_logFolderBytes, GetLong(st, "bytes"));
+                    _logFolderTotalBytes = Math.Max(_logFolderTotalBytes, GetLong(st, "totalBytes"));
+                    _logFolderTransfers = Math.Max(_logFolderTransfers, GetLong(st, "transfers"));
+                    _logFolderTotalTransfers = Math.Max(_logFolderTotalTransfers, GetLong(st, "totalTransfers"));
+                    _logFolderChecks = Math.Max(_logFolderChecks, GetLong(st, "checks"));
+                    _logFolderTotalChecks = Math.Max(_logFolderTotalChecks, GetLong(st, "totalChecks"));
+                    _logFolderErrors = Math.Max(_logFolderErrors, GetLong(st, "errors"));
+                    _logFolderSpeed = Math.Max(_logFolderSpeed, GetDouble(st, "speed"));
+                    _logFolderElapsed = Math.Max(_logFolderElapsed, GetDouble(st, "elapsedTime"));
+                }
                 string lvl = GetStr(m, "level", "info").ToLowerInvariant();
                 string msg = GetStr(m, "msg", "").Trim();
                 string obj = GetStr(m, "object", "").Trim();
@@ -3273,13 +3673,36 @@ namespace DriveSyncApp
                 if (msg.IndexOf("Elapsed time:", StringComparison.OrdinalIgnoreCase) >= 0 && msg.IndexOf("Checks:", StringComparison.OrdinalIgnoreCase) >= 0) return;
 
                 string outLevel = "info";
+                string text;
+                if (lvl == "notice" && msg.IndexOf("Skipped copy as --dry-run is set", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    RecordUpload(obj, "Pending", GetLong(m, "size"), folderLabel);
+                    string dryText = string.IsNullOrEmpty(obj) ? msg : ("Would upload: " + obj);
+                    AddLog("notice", ShortenUserLog(dryText));
+                    return;
+                }
                 if (lvl == "error" || lvl == "critical") outLevel = "error";
                 else if (lvl == "warning" || lvl == "notice") outLevel = "notice";
-                else                 if (msg.StartsWith("Copied", StringComparison.OrdinalIgnoreCase) || msg.IndexOf("Copied (", StringComparison.OrdinalIgnoreCase) >= 0) outLevel = "upload";
+                else if (msg.StartsWith("Copied", StringComparison.OrdinalIgnoreCase) || msg.IndexOf("Copied (", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    outLevel = "upload";
+                    string tag = msg.IndexOf("replaced", StringComparison.OrdinalIgnoreCase) >= 0 ? "Updated" : "New";
+                    RecordUpload(obj, tag, GetLong(m, "size"), folderLabel);
+                    string reason = "changed or new";
+                    if (msg.IndexOf("replaced", StringComparison.OrdinalIgnoreCase) >= 0) reason = "changed — uploading update";
+                    else if (msg.IndexOf("new", StringComparison.OrdinalIgnoreCase) >= 0) reason = "new file — uploading";
+                    text = string.IsNullOrEmpty(obj)
+                        ? ("Uploading (" + reason + ")")
+                        : ("Uploading (" + reason + "): " + obj);
+                    text = ShortenUserLog(text);
+                    if (!string.IsNullOrEmpty(text)) AddLog(outLevel, text);
+                    return;
+                }
 
+                if ((lvl == "error" || lvl == "critical") && IsFatalCopyFault(msg)) _fatalCopyFault = true;
                 if ((lvl == "error" || lvl == "critical") && !string.IsNullOrEmpty(obj)) RecordFailure(obj, folderLabel);
 
-                string text = string.IsNullOrEmpty(obj) ? msg : (obj + ": " + msg);
+                text = string.IsNullOrEmpty(obj) ? msg : (obj + ": " + msg);
                 text = ShortenUserLog(text);
                 if (!string.IsNullOrEmpty(text)) AddLog(outLevel, text);
             }
@@ -3290,10 +3713,43 @@ namespace DriveSyncApp
             }
         }
 
+        private static void LogCompareProgress(string folder, List<string> checking, List<TransferItem> transferring, long checks, long transfers)
+        {
+            if (checks == _lastProgressLogChecks && transfers == _lastProgressLogTransfers
+                && (checking == null || checking.Count == 0)
+                && (transferring == null || transferring.Count == 0)) return;
+            _lastProgressLogChecks = checks;
+            _lastProgressLogTransfers = transfers;
+
+            var parts = new List<string>();
+            if (checking != null)
+            {
+                for (int i = 0; i < checking.Count && i < 4; i++)
+                {
+                    if (!string.IsNullOrEmpty(checking[i])) parts.Add("checking " + checking[i]);
+                }
+            }
+            if (transferring != null)
+            {
+                for (int i = 0; i < transferring.Count && i < 3; i++)
+                {
+                    if (transferring[i] != null && !string.IsNullOrEmpty(transferring[i].name))
+                        parts.Add("uploading " + transferring[i].name);
+                }
+            }
+            string detail = parts.Count > 0 ? (" Now: " + string.Join("; ", parts.ToArray()) + ".") : "";
+            AddLog("info", "Comparing " + (folder ?? "files") + " — already on Drive " + checks
+                + ", uploaded " + transfers + "." + detail);
+        }
+
         private static void RecordSkip(string obj, string localRoot)
         {
             string name = (obj ?? "").Trim();
             if (name.Length == 0) return;
+            if (name.StartsWith("Unchanged skipping", StringComparison.OrdinalIgnoreCase))
+            {
+                name = name.Substring("Unchanged skipping".Length).Trim().Trim(':').Trim();
+            }
             long size = 0;
             try
             {
@@ -3305,13 +3761,52 @@ namespace DriveSyncApp
                 if (File.Exists(full)) size = new FileInfo(full).Length;
             }
             catch { }
+            bool sampleLog = false;
             lock (StateLock)
             {
                 _sync.skippedListed++;
                 _sync.skippedBytes += size;
                 if (_sync.skippedFiles == null) _sync.skippedFiles = new List<string>();
-                _sync.skippedFiles.Add(name);
+                string label = size > 0
+                    ? (name + "  [" + FormatBytesShort(size) + "]")
+                    : name;
+                _sync.skippedFiles.Add(label);
                 if (_sync.skippedFiles.Count > SkipNameCap) _sync.skippedFiles.RemoveAt(0);
+                long now = DateTime.UtcNow.Ticks;
+                // Sample a few skips into the live log so the UI shows activity without flooding.
+                if (_sync.skippedListed <= 8 || (now - _lastSkipLogAt) > TimeSpan.FromSeconds(2).Ticks)
+                {
+                    _lastSkipLogAt = now;
+                    sampleLog = true;
+                }
+            }
+            if (sampleLog) AddLog("skip", "Already on Drive (" + CompareLabel() + "): " + name);
+        }
+
+        private static void RecordUpload(string obj, string tag, long jsonSize, string localRoot)
+        {
+            string name = (obj ?? "").Replace('\\', '/').Trim();
+            if (name.Length == 0) return;
+            long size = jsonSize;
+            if (size <= 0 && !string.IsNullOrEmpty(localRoot))
+            {
+                try
+                {
+                    string full = Path.IsPathRooted(name) ? name : Path.Combine(localRoot, name.Replace('/', Path.DirectorySeparatorChar));
+                    if (File.Exists(full)) size = new FileInfo(full).Length;
+                }
+                catch { }
+            }
+            string kind = string.IsNullOrEmpty(tag) ? "New" : tag;
+            string label = size > 0
+                ? (kind + ": " + name + "  [" + FormatBytesShort(size) + "]")
+                : (kind + ": " + name);
+            lock (StateLock)
+            {
+                _sync.uploadedListed++;
+                if (_sync.uploadedFiles == null) _sync.uploadedFiles = new List<string>();
+                _sync.uploadedFiles.Add(label);
+                if (_sync.uploadedFiles.Count > 300) _sync.uploadedFiles.RemoveAt(0);
             }
         }
 
@@ -3597,7 +4092,7 @@ namespace DriveSyncApp
                         if (cfg.pacerMinSleepMs <= 0) cfg.pacerMinSleepMs = 10;
                         if (string.IsNullOrEmpty(cfg.theme)) cfg.theme = "dark";
                         if (string.IsNullOrEmpty(cfg.orderBy)) cfg.orderBy = "size,descending";
-                        if (string.IsNullOrEmpty(cfg.compareMode)) cfg.compareMode = "size";
+                        cfg.compareMode = string.IsNullOrEmpty(cfg.compareMode) ? "modtime" : NormalizeCompare(cfg.compareMode);
                         if (cfg.quietStartHour < 0 || cfg.quietStartHour > 23) cfg.quietStartHour = 22;
                         if (cfg.quietEndHour < 0 || cfg.quietEndHour > 23) cfg.quietEndHour = 7;
                         _config = cfg;
@@ -3637,12 +4132,29 @@ namespace DriveSyncApp
         {
             string exePath = Application.ExecutablePath;
             string arg = enabled
-                ? "/Create /TN \"" + TaskName + "\" /TR \"\\\"" + exePath + "\\\" --sync-now\" /SC HOURLY /F"
+                ? "/Create /TN \"" + TaskName + "\" /TR \"\\\"" + exePath + "\\\" --minimized --sync-now\" /SC HOURLY /F"
                 : "/Delete /TN \"" + TaskName + "\" /F";
             var psi = new ProcessStartInfo("schtasks.exe", arg);
             psi.CreateNoWindow = true;
             psi.UseShellExecute = false;
             try { using (var p = Process.Start(psi)) { p.WaitForExit(); } } catch { }
+            if (enabled) AllowScheduledTaskOnBattery();
+        }
+
+        private static void AllowScheduledTaskOnBattery()
+        {
+            try
+            {
+                string cmd = "-NoProfile -Command \"Set-ScheduledTask -TaskName '" + TaskName + "' -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew)\"";
+                var psi = new ProcessStartInfo("powershell.exe", cmd);
+                psi.CreateNoWindow = true;
+                psi.UseShellExecute = false;
+                using (var p = Process.Start(psi))
+                {
+                    if (p != null) p.WaitForExit(8000);
+                }
+            }
+            catch { }
         }
 
         private static bool IsAutostartEnabled()
@@ -3751,8 +4263,8 @@ namespace DriveSyncApp
             if (minAgeMinutes > 0) args.Append(" --min-age ").Append(minAgeMinutes).Append("m");
             if (!string.IsNullOrEmpty(filesFrom)) args.Append(" --files-from \"").Append(filesFrom).Append("\"");
             if (string.IsNullOrEmpty(filesFrom) && File.Exists(ExcludePath)) args.Append(" --exclude-from \"").Append(ExcludePath).Append("\"");
-            string level = _config.verboseSkips ? "DEBUG" : "INFO";
-            args.Append(" --use-json-log --stats 2s --log-level ").Append(level).Append(" --log-file \"").Append(logFile).Append("\"");
+            // DEBUG is required so rclone emits "Unchanged skipping" for the Already on Drive list.
+            args.Append(" --use-json-log --stats 2s --log-level DEBUG --log-file \"").Append(logFile).Append("\"");
             if (dryRun) args.Append(" --dry-run");
             return args.ToString();
         }
@@ -3800,6 +4312,8 @@ namespace DriveSyncApp
                     { "speedHistory", s.speedHistory ?? new List<double>() },
                     { "skippedFiles", s.skippedFiles ?? new List<string>() },
                     { "skippedListed", s.skippedListed },
+                    { "uploadedFiles", s.uploadedFiles ?? new List<string>() },
+                    { "uploadedListed", s.uploadedListed },
                     { "parallelism", s.parallelism },
                     { "effectiveChunkMb", s.effectiveChunkMb }
                 };
@@ -3837,6 +4351,8 @@ namespace DriveSyncApp
                     _sync.effectiveChunkMb = (int)GetLong(m, "effectiveChunkMb");
                     _sync.speedHistory = ReadDoubleList(m, "speedHistory");
                     _sync.skippedFiles = ReadStringList(m, "skippedFiles");
+                    _sync.uploadedListed = GetLong(m, "uploadedListed");
+                    _sync.uploadedFiles = ReadStringList(m, "uploadedFiles");
                     _sync.lastCompleted = _sync.summaryReady && !_sync.summaryStopped;
                 }
             }
@@ -3881,7 +4397,11 @@ namespace DriveSyncApp
                 { "scannedAt", _review.scannedAt ?? "" },
                 { "deleteStatus", _review.deleteStatus ?? "" },
                 { "trashed", _review.trashed },
-                { "deleteErrors", _review.deleteErrors ?? "" }
+                { "deleteErrors", _review.deleteErrors ?? "" },
+                { "restoring", _review.restoring },
+                { "restoreStatus", _review.restoreStatus ?? "" },
+                { "restored", _review.restored },
+                { "restoreErrors", _review.restoreErrors ?? "" }
             };
         }
 
@@ -4157,6 +4677,51 @@ namespace DriveSyncApp
                 || m.IndexOf("object not found", StringComparison.Ordinal) >= 0;
         }
 
+        private static bool ValidateReviewSelectionLocked(List<string> requested, string actionVerb, out List<ReviewItem> jobs, out string error)
+        {
+            jobs = new List<ReviewItem>();
+            error = null;
+            if (_review.deleting || _review.restoring)
+            {
+                error = "A Drive-only file operation is already running.";
+                return false;
+            }
+            if (_review.running)
+            {
+                error = "Wait for the review list to finish before " + actionVerb + ".";
+                return false;
+            }
+            if (_review.items == null)
+            {
+                error = "Run a review first.";
+                return false;
+            }
+            var byPath = new Dictionary<string, ReviewItem>(StringComparer.OrdinalIgnoreCase);
+            foreach (ReviewItem it in _review.items)
+            {
+                if (it != null && !string.IsNullOrEmpty(it.path) && !byPath.ContainsKey(it.path)) byPath[it.path] = it;
+            }
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string raw in requested)
+            {
+                string mappedRoot, relative, normalized;
+                if (!TryMapRemotePath(raw, out mappedRoot, out relative, out normalized))
+                {
+                    error = "Refused a path outside the mapped Drive folders.";
+                    return false;
+                }
+                if (!seen.Add(normalized)) continue;
+                ReviewItem found;
+                if (!byPath.TryGetValue(normalized, out found))
+                {
+                    error = "Refused a path that is not in the current review list.";
+                    return false;
+                }
+                jobs.Add(found);
+            }
+            return true;
+        }
+
         private static bool TryBeginReviewDelete(List<string> requested, int confirm, out int accepted, out string error)
         {
             accepted = 0;
@@ -4171,44 +4736,13 @@ namespace DriveSyncApp
                 error = "Confirmation count does not match the selection. Nothing was deleted.";
                 return false;
             }
-            var jobs = new List<ReviewItem>();
+            List<ReviewItem> jobs;
             lock (StateLock)
             {
-                if (_review.deleting)
+                if (!ValidateReviewSelectionLocked(requested, "deleting", out jobs, out error))
                 {
-                    error = "A trash move is already running. Nothing else was deleted.";
+                    error += " Nothing was deleted.";
                     return false;
-                }
-                if (_review.running)
-                {
-                    error = "Wait for the review list to finish. Nothing was deleted.";
-                    return false;
-                }
-                if (_review.items == null)
-                {
-                    error = "Run a review first. Nothing was deleted.";
-                    return false;
-                }
-                var byPath = new Dictionary<string, ReviewItem>(StringComparer.OrdinalIgnoreCase);
-                foreach (ReviewItem it in _review.items)
-                {
-                    if (it != null && !string.IsNullOrEmpty(it.path) && !byPath.ContainsKey(it.path)) byPath[it.path] = it;
-                }
-                foreach (string raw in requested)
-                {
-                    string mappedRoot, relative, normalized;
-                    if (!TryMapRemotePath(raw, out mappedRoot, out relative, out normalized))
-                    {
-                        error = "Refused a path outside the mapped Drive folders. Nothing was deleted.";
-                        return false;
-                    }
-                    ReviewItem found;
-                    if (!byPath.TryGetValue(normalized, out found))
-                    {
-                        error = "Refused a path that is not in the current review list. Nothing was deleted.";
-                        return false;
-                    }
-                    jobs.Add(found);
                 }
                 _review.deleting = true;
                 _review.deleteErrors = "";
@@ -4218,6 +4752,220 @@ namespace DriveSyncApp
             accepted = jobs.Count;
             ThreadPool.QueueUserWorkItem(delegate { RunReviewDelete(jobs); });
             return true;
+        }
+
+        private static bool TryBeginReviewRestore(List<string> requested, out int accepted, out string error)
+        {
+            accepted = 0;
+            error = null;
+            if (requested == null || requested.Count == 0)
+            {
+                error = "Select at least one item to restore.";
+                return false;
+            }
+            List<ReviewItem> jobs;
+            lock (StateLock)
+            {
+                if (!ValidateReviewSelectionLocked(requested, "restoring", out jobs, out error))
+                {
+                    return false;
+                }
+                _review.restoring = true;
+                _review.restoreErrors = "";
+                _review.restored = 0;
+                _review.restoreStatus = "Restoring " + jobs.Count + " item(s) to this PC…";
+            }
+            accepted = jobs.Count;
+            ThreadPool.QueueUserWorkItem(delegate { RunReviewRestore(jobs); });
+            return true;
+        }
+
+        private static bool IsPathUnderBase(string fullCandidate, string fullBase)
+        {
+            return string.Equals(fullCandidate, fullBase, StringComparison.OrdinalIgnoreCase)
+                || fullCandidate.StartsWith(fullBase + "\\", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string ResolveTrustedLocalRoot(string mappedRemoteRoot, string hintLocalRoot, Dictionary<string, string> rootMap, HashSet<string> knownLocals)
+        {
+            string matched;
+            if (!string.IsNullOrEmpty(mappedRemoteRoot) && rootMap.TryGetValue(mappedRemoteRoot, out matched))
+                return matched;
+            if (!string.IsNullOrEmpty(hintLocalRoot))
+            {
+                try
+                {
+                    string normHint = Path.GetFullPath(hintLocalRoot).TrimEnd('\\');
+                    if (knownLocals.Contains(normHint)) return normHint;
+                }
+                catch { }
+            }
+            return "";
+        }
+
+        private static void RunReviewRestore(List<ReviewItem> jobs)
+        {
+            int restored = 0;
+            var errors = new List<string>();
+            var remove = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var covered = new List<string>();
+            try
+            {
+                string remote;
+                var rootMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                var knownLocals = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                lock (StateLock)
+                {
+                    remote = _config.remote;
+                    if (_config.folders != null)
+                    {
+                        foreach (FolderMapping f in _config.folders)
+                        {
+                            if (f == null || !f.enabled || string.IsNullOrEmpty(f.localPath)) continue;
+                            string rp = (f.remotePath ?? "").Replace('\\', '/').Trim().Trim('/');
+                            if (!rootMap.ContainsKey(rp)) rootMap[rp] = f.localPath;
+                            try { knownLocals.Add(Path.GetFullPath(f.localPath).TrimEnd('\\')); } catch { }
+                        }
+                    }
+                }
+                var dirs = new List<ReviewItem>();
+                foreach (ReviewItem it in jobs) if (it != null && it.isDir) dirs.Add(it);
+                dirs.Sort(delegate(ReviewItem a, ReviewItem b) { return Depth(a.path).CompareTo(Depth(b.path)); });
+
+                foreach (ReviewItem d in dirs)
+                {
+                    if (IsUnderAny(d.path, covered)) continue;
+                    string root, rel, norm;
+                    if (!TryMapRemotePath(d.path, out root, out rel, out norm))
+                    {
+                        errors.Add("Skipped an unsafe folder.");
+                        continue;
+                    }
+                    string localRoot = ResolveTrustedLocalRoot(root, d.localRoot, rootMap, knownLocals);
+                    if (string.IsNullOrEmpty(localRoot))
+                    {
+                        errors.Add(norm + ": No matching mapped folder on this PC.");
+                        continue;
+                    }
+                    string baseFull = Path.GetFullPath(localRoot).TrimEnd('\\');
+                    string destFull = string.IsNullOrEmpty(rel)
+                        ? baseFull
+                        : Path.GetFullPath(Path.Combine(baseFull, rel.Replace('/', Path.DirectorySeparatorChar)));
+                    if (!IsPathUnderBase(destFull, baseFull))
+                    {
+                        errors.Add("Skipped an unsafe local path.");
+                        continue;
+                    }
+                    try { Directory.CreateDirectory(destFull); } catch { }
+                    string output;
+                    int code = RunRcloneExit("copy \"" + remote + ":" + norm + "\" \"" + destFull + "\" --ignore-existing --fast-list --transfers 4 --checkers 8", out output);
+                    if (code == 0)
+                    {
+                        restored++;
+                        covered.Add(norm);
+                        remove.Add(d.path);
+                    }
+                    else errors.Add(norm + ": " + TrimErr(output, code));
+                }
+
+                var filesByRoot = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+                var itemsByRoot = new Dictionary<string, List<ReviewItem>>(StringComparer.OrdinalIgnoreCase);
+                var localByRoot = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (ReviewItem it in jobs)
+                {
+                    if (it == null || it.isDir) continue;
+                    if (IsUnderAny(it.path, covered)) continue;
+                    string root, rel, norm;
+                    if (!TryMapRemotePath(it.path, out root, out rel, out norm))
+                    {
+                        errors.Add("Skipped an unsafe file.");
+                        continue;
+                    }
+                    string localRoot = ResolveTrustedLocalRoot(root, it.localRoot, rootMap, knownLocals);
+                    if (string.IsNullOrEmpty(localRoot))
+                    {
+                        errors.Add(norm + ": No matching mapped folder on this PC.");
+                        continue;
+                    }
+                    string baseFull = Path.GetFullPath(localRoot).TrimEnd('\\');
+                    string destFull = Path.GetFullPath(Path.Combine(baseFull, rel.Replace('/', Path.DirectorySeparatorChar)));
+                    if (!IsPathUnderBase(destFull, baseFull))
+                    {
+                        errors.Add("Skipped an unsafe local path.");
+                        continue;
+                    }
+                    string key = root + "|" + baseFull;
+                    if (!filesByRoot.ContainsKey(key))
+                    {
+                        filesByRoot[key] = new List<string>();
+                        itemsByRoot[key] = new List<ReviewItem>();
+                        localByRoot[key] = baseFull;
+                    }
+                    filesByRoot[key].Add(rel);
+                    itemsByRoot[key].Add(it);
+                }
+
+                foreach (KeyValuePair<string, List<string>> kv in filesByRoot)
+                {
+                    string remoteRoot = kv.Key.Substring(0, kv.Key.IndexOf('|'));
+                    string baseFull = localByRoot[kv.Key];
+                    string tmp = Path.Combine(LogsDir, "restore_" + Guid.NewGuid().ToString("N") + ".txt");
+                    try
+                    {
+                        Directory.CreateDirectory(baseFull);
+                        File.WriteAllLines(tmp, kv.Value.ToArray(), new UTF8Encoding(false));
+                        string arg = "copy \"" + remote + ":" + remoteRoot + "\" \"" + baseFull + "\" --files-from-raw \"" + tmp + "\" --ignore-existing --fast-list --transfers 4 --checkers 8";
+                        string output;
+                        int code = RunRcloneExit(arg, out output);
+                        if (code == 0)
+                        {
+                            restored += kv.Value.Count;
+                            foreach (ReviewItem item in itemsByRoot[kv.Key]) remove.Add(item.path);
+                        }
+                        else errors.Add(remoteRoot + ": " + TrimErr(output, code));
+                    }
+                    catch (Exception ex)
+                    {
+                        errors.Add(remoteRoot + ": " + ex.Message);
+                    }
+                    finally
+                    {
+                        try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                    }
+                }
+
+                lock (StateLock)
+                {
+                    if (remove.Count > 0 && _review.items != null)
+                    {
+                        var left = new List<ReviewItem>();
+                        foreach (ReviewItem it in _review.items)
+                        {
+                            if (it == null || remove.Contains(it.path) || IsUnderAny(it.path, covered)) continue;
+                            left.Add(it);
+                        }
+                        _review.items = left;
+                    }
+                    _review.restoring = false;
+                    _review.restored = restored;
+                    _review.restoreErrors = string.Join(" ", errors.ToArray());
+                    _review.restoreStatus = errors.Count == 0
+                        ? ("Restored " + restored + " item(s) to this PC (existing files kept safely).")
+                        : ("Restore finished with problems. " + _review.restoreErrors);
+                    if (remove.Count > 0) _review.scannedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                }
+                AddLog(errors.Count == 0 ? "info" : "error", _review.restoreStatus);
+            }
+            catch (Exception ex)
+            {
+                lock (StateLock)
+                {
+                    _review.restoring = false;
+                    _review.restoreErrors = ex.Message;
+                    _review.restoreStatus = "Restore failed. " + ex.Message;
+                }
+                AddLog("error", "Restore failed: " + ex.Message);
+            }
         }
 
         private static void RunReviewDelete(List<ReviewItem> jobs)
@@ -4550,7 +5298,7 @@ namespace DriveSyncApp
         public bool resumeOnLaunch = true;
         public int minAgeMinutes = 0;
         public string orderBy = "size,descending";
-        public string compareMode = "size";
+        public string compareMode = "modtime";
         public int bwlimitMb = 0;
         public bool quietHours = false;
         public int quietStartHour = 22;
@@ -4560,6 +5308,10 @@ namespace DriveSyncApp
         public bool verboseSkips = false;
         public bool watchFolders = false;
         public bool pipelineFolders = false;
+        public bool notifyOnComplete = true;
+        public bool mountOnLaunch = false;
+        public string mountLetter = "G";
+        public string mountRemote = "";
         public List<FolderMapping> folders = new List<FolderMapping>();
     }
 
@@ -4622,6 +5374,8 @@ namespace DriveSyncApp
         public double averageSpeed = 0;
         public List<double> speedHistory = new List<double>();
         public List<string> skippedFiles = new List<string>();
+        public List<string> uploadedFiles = new List<string>();
+        public long uploadedListed = 0;
         public bool summaryReady = false;
         public bool summaryStopped = false;
         public long summaryUploaded = 0;
@@ -4632,7 +5386,7 @@ namespace DriveSyncApp
         public string summaryText = "";
         public int parallelism = 0;
         public int effectiveChunkMb = 0;
-        public string compare = "size-only";
+        public string compare = "size+modtime";
         public string uploadVerb = "copy";
         public string lastStatus = "Ready to sync";
         public bool lastCompleted = false;
@@ -4669,6 +5423,8 @@ namespace DriveSyncApp
                 averageSpeed = averageSpeed,
                 speedHistory = speedHistory == null ? new List<double>() : new List<double>(speedHistory),
                 skippedFiles = skippedFiles == null ? new List<string>() : new List<string>(skippedFiles),
+                uploadedFiles = uploadedFiles == null ? new List<string>() : new List<string>(uploadedFiles),
+                uploadedListed = uploadedListed,
                 summaryReady = summaryReady,
                 summaryStopped = summaryStopped,
                 summaryUploaded = summaryUploaded,
@@ -4707,6 +5463,7 @@ namespace DriveSyncApp
     {
         public bool running = false;
         public bool deleting = false;
+        public bool restoring = false;
         public bool scanned = false;
         public bool truncated = false;
         public string error = "";
@@ -4716,6 +5473,9 @@ namespace DriveSyncApp
         public string deleteStatus = "";
         public string deleteErrors = "";
         public int trashed = 0;
+        public string restoreStatus = "";
+        public string restoreErrors = "";
+        public int restored = 0;
         public List<ReviewItem> items = new List<ReviewItem>();
     }
 
@@ -4730,6 +5490,7 @@ namespace DriveSyncApp
     public class SyncCheckpoint
     {
         public bool resumable = false;
+        public bool userHold = false;
         public bool dryRun = false;
         public string phase = "";
         public string reason = "";
@@ -4747,6 +5508,8 @@ namespace DriveSyncApp
         public long skippedListed = 0;
         public List<string> skippedFiles = new List<string>();
         public List<string> failedFiles = new List<string>();
+        public long uploadedListed = 0;
+        public List<string> uploadedFiles = new List<string>();
         public string updatedAt = "";
         public string statusText = "";
     }

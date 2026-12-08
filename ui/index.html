@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-mode="light">
+<html lang="en" data-mode="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -13,7 +13,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./app.css?v=11">
+  <link rel="stylesheet" href="./app.css?v=13">
 </head>
 <body>
   <div class="app-shell">
@@ -27,20 +27,25 @@
               <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"></path>
             </svg>
           </div>
-          <div>
+          <div class="brand-copy">
             <div class="brand-title">DriveSync</div>
             <div class="brand-sub" id="topSub">Starting</div>
           </div>
         </div>
         <div class="topbar-actions">
-          <span class="chip" id="connChip">Checking account</span>
-          <span class="chip" id="netChip">Checking network</span>
-          <button type="button" class="btn btn--sm" id="btnTheme">Dark theme</button>
-          <button type="button" class="btn btn--sm" id="btnDryRun">Preview dry run</button>
-          <button type="button" class="btn btn--primary btn--sm" id="btnStart">Start sync</button>
-          <button type="button" class="btn btn--sm" id="btnFresh" hidden>Start over</button>
-          <button type="button" class="btn btn--sm" id="btnRetryFailed" hidden>Retry failed</button>
-          <button type="button" class="btn btn--danger btn--sm" id="btnStop" hidden>Pause</button>
+          <div class="topbar-cluster">
+            <span class="chip" id="connChip">Checking account</span>
+            <span class="chip" id="netChip">Checking network</span>
+          </div>
+          <span class="topbar-sep" aria-hidden="true"></span>
+          <div class="topbar-cluster">
+            <button type="button" class="btn btn--sm" id="btnDryRun">Preview dry run</button>
+            <button type="button" class="btn btn--primary btn--sm" id="btnStart">Start sync</button>
+            <button type="button" class="btn btn--sm" id="btnFresh" hidden>Start over</button>
+            <button type="button" class="btn btn--sm" id="btnRetryFailed" hidden>Retry failed</button>
+            <button type="button" class="btn btn--danger btn--sm" id="btnStop" hidden>Pause</button>
+            <button type="button" class="btn btn--ghost btn--sm" id="btnTheme">Light theme</button>
+          </div>
         </div>
       </div>
     </header>
@@ -53,7 +58,7 @@
         <button type="button" class="tab-btn" role="tab" data-tab="review" aria-selected="false">Drive-only</button>
         <button type="button" class="tab-btn" role="tab" data-tab="logs" aria-selected="false">Logs</button>
         <button type="button" class="tab-btn" role="tab" data-tab="library" aria-selected="false">Library</button>
-        <button type="button" class="tab-btn" role="tab" data-tab="settings" aria-selected="false">Speed</button>
+        <button type="button" class="tab-btn" role="tab" data-tab="settings" aria-selected="false">Settings</button>
       </div>
     </nav>
 
@@ -64,146 +69,187 @@
       </div>
 
       <section data-panel="dashboard">
-        <div class="summary-bar" id="summaryBar" hidden>
-          <p id="summaryText">No sync yet.</p>
-          <button type="button" class="btn btn--sm" id="btnOfferReview">Review Drive-only files</button>
-        </div>
-
-        <div class="dash">
-          <div class="dash-main">
-            <div class="trace">
-              <div class="trace-head">
-                <div>
-                  <h1 class="screen-title" id="progressTitle">Ready to sync</h1>
-                  <p class="trace-note" id="progressMeta">One-way copy. Same path and same size stays on Drive.</p>
-                </div>
-                <div class="trace-speed">
-                  <div class="figure" id="statSpeed">0 B/s</div>
-                  <div class="figure-label" id="liveParallel">Uploading 0 files at once</div>
-                </div>
+        <div class="console-hero">
+          <div class="console-trace">
+            <div class="trace-top">
+              <div class="trace-title-group">
+                <h1 class="screen-title" id="progressTitle">Ready to sync</h1>
+                <p class="trace-note" id="progressMeta">One-way backup. Code and file changes are uploaded automatically.</p>
               </div>
-              <canvas id="speedCanvas" class="speed-canvas" width="640" height="120" aria-label="Upload speed this session"></canvas>
+              <button type="button" class="chip chip--cool chip-action" id="btnCompareStatus" title="Change compare mode in Settings">Compare: Size + modified time</button>
+            </div>
+
+            <div class="trace-readout">
+              <div class="figure" id="statSpeed">0 B/s</div>
+              <div class="trace-workers" id="liveParallel">Idle, ready to compare and upload</div>
+            </div>
+
+            <div class="trace-chart-well">
+              <canvas id="speedCanvas" class="speed-canvas" width="640" height="112" aria-label="Upload speed this session"></canvas>
+            </div>
+
+            <div class="trace-progress">
               <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="mainProgressTrack">
                 <div class="progress-fill" id="mainProgressFill"></div>
               </div>
+              <span class="trace-pct" id="progressPct">0%</span>
             </div>
 
-            <div class="block">
-              <div class="block-head">
-                <h2>Files uploading now</h2>
-                <span id="activeCountMeta">0 files</span>
-              </div>
-              <div class="table-wrap transfer-scroller">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>File</th>
-                      <th>Size</th>
-                      <th>Progress</th>
-                      <th>Speed</th>
-                      <th>State</th>
-                    </tr>
-                  </thead>
-                  <tbody id="activeTransfersBody">
-                    <tr><td colspan="5" class="empty-state">No files are uploading. Start a sync when you are ready.</td></tr>
-                  </tbody>
-                </table>
-              </div>
-            </div>
-
-            <div class="block" id="failedBlock">
-              <div class="block-head">
-                <h2>Failed files</h2>
-                <div class="row-actions">
-                  <span id="failedCountMeta">0 files</span>
-                  <button type="button" class="btn btn--primary btn--sm" id="btnReuploadFailed">Re-upload to same folder</button>
-                </div>
-              </div>
-              <p class="field-hint" id="dropNote">A dropped connection is retried. The file is not left behind.</p>
-              <ul class="skip-list" id="failedList">
-                <li class="empty-state">Files that error during a copy stay here so they can be retried without starting the whole run over.</li>
-              </ul>
-            </div>
-
-            <div class="block">
-              <div class="block-head">
-                <h2>Recent runs</h2>
-              </div>
-              <ul class="skip-list" id="historyList">
-                <li class="empty-state">Finished and paused copies show up here, including ones that continued after a shutdown.</li>
-              </ul>
-            </div>
-
-            <div class="block">
-              <div class="block-head">
-                <h2>Already on Drive</h2>
-                <span id="skipCountMeta">0 skipped</span>
-              </div>
-              <ul class="skip-list" id="skipList">
-                <li class="empty-state">Skipped files show up here while a sync runs.</li>
-              </ul>
-            </div>
-
-            <div class="block">
-              <div class="block-head">
-                <h2>Mapped folders</h2>
-                <span id="folderSummaryMeta">0 folders</span>
-              </div>
-              <div class="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Local folder</th>
-                      <th>Drive path</th>
-                      <th>State</th>
-                    </tr>
-                  </thead>
-                  <tbody id="overviewFoldersBody"></tbody>
-                </table>
-              </div>
+            <div class="summary-bar" id="summaryBar" hidden>
+              <p id="summaryText">No sync yet.</p>
+              <button type="button" class="btn btn--sm" id="btnOfferReview">Review Drive-only files</button>
             </div>
           </div>
 
-          <aside class="rail" aria-label="Session figures">
-            <div class="rail-item">
-              <div class="figure-label">Bytes sent</div>
-              <div class="figure figure--md" id="statBytes">0 B</div>
-              <div class="figure-note" id="statBytesOf">of 0 B this session</div>
+          <aside class="console-ledger" aria-label="Session figures">
+            <div class="metric-grid">
+              <div class="metric-cell">
+                <div class="figure-label">Transferred</div>
+                <div class="figure figure--md" id="statBytes">0 B</div>
+                <div class="figure-note" id="statBytesOf">of 0 B queued</div>
+              </div>
+              <div class="metric-cell">
+                <div class="figure-label">Average pace</div>
+                <div class="figure figure--md" id="statAvg">0 B/s</div>
+                <div class="figure-note" id="statEta">Idle</div>
+              </div>
+              <div class="metric-cell">
+                <div class="figure-label">Sending now</div>
+                <div class="figure figure--md" id="statUploading">0</div>
+                <div class="figure-note" id="statConfigured">Up to 48 parallel files</div>
+              </div>
+              <div class="metric-cell">
+                <div class="figure-label">Already on Drive</div>
+                <div class="figure figure--md" id="statSkipped">0</div>
+                <div class="figure-note" id="statSkippedBytes">0 B unchanged</div>
+              </div>
+              <div class="metric-cell">
+                <div class="figure-label">Total checked</div>
+                <div class="figure figure--md" id="statChecked">0</div>
+                <div class="figure-note" id="statCheckedNote">0 skipped, 0 uploaded</div>
+              </div>
+              <div class="metric-cell">
+                <div class="figure-label">Errors</div>
+                <div class="figure figure--md" id="statErrors">0</div>
+                <div class="figure-note" id="statFolder">Idle</div>
+              </div>
             </div>
-            <div class="rail-item">
-              <div class="figure-label">Average since start</div>
-              <div class="figure figure--md" id="statAvg">0 B/s</div>
-              <div class="figure-note" id="statEta">Idle</div>
-            </div>
-            <div class="rail-item">
-              <div class="figure-label">Sending now</div>
-              <div class="figure figure--md" id="statUploading">0</div>
-              <div class="figure-note" id="statConfigured">Up to 16 at once</div>
-            </div>
-            <div class="rail-item">
-              <div class="figure-label">Skipped</div>
-              <div class="figure figure--md" id="statSkipped">0</div>
-              <div class="figure-note" id="statSkippedBytes">0 B already on Drive</div>
-            </div>
-            <div class="rail-item">
-              <div class="figure-label">Checked</div>
-              <div class="figure figure--md" id="statChecked">0</div>
-              <div class="figure-note" id="statCheckedNote">Size comparisons</div>
-            </div>
-            <div class="rail-item">
-              <div class="figure-label">Errors</div>
-              <div class="figure figure--md" id="statErrors">0</div>
-              <div class="figure-note" id="statFolder">Idle</div>
-            </div>
-            <div class="rail-item">
-              <div class="figure-label">Drive quota</div>
-              <div class="figure figure--md" id="dashQuotaUsed">Unavailable</div>
+
+            <div class="quota-row">
+              <div class="quota-head">
+                <div class="figure-label">Drive quota</div>
+                <div class="figure figure--md" id="dashQuotaUsed">Unavailable</div>
+              </div>
               <div class="figure-note" id="dashQuotaDetail">Connect an account to read quota.</div>
               <div class="progress-track progress-track--thin">
                 <div class="progress-fill progress-fill--cool" id="dashQuotaFill"></div>
               </div>
             </div>
           </aside>
+        </div>
+
+        <div class="console-panel panel--bad" id="failedBlock" hidden>
+          <div class="block-head">
+            <h2>Failed files</h2>
+            <div class="row-actions">
+              <span class="figure-note" id="failedCountMeta">0 files</span>
+              <button type="button" class="btn btn--danger btn--sm" id="btnReuploadFailed">Re-upload selected</button>
+            </div>
+          </div>
+          <p class="field-hint" id="dropNote">Dropped connections are retried cleanly into the same folder.</p>
+          <ul class="skip-list" id="failedList">
+            <li class="empty-state">No failed files.</li>
+          </ul>
+        </div>
+
+        <div class="console-panel">
+          <div class="block-head">
+            <h2>Files uploading now</h2>
+            <span class="figure-note" id="activeCountMeta">0 active</span>
+          </div>
+          <div class="table-wrap transfer-scroller">
+            <table>
+              <thead>
+                <tr>
+                  <th>File</th>
+                  <th>Size</th>
+                  <th>Progress</th>
+                  <th>Speed</th>
+                  <th>State</th>
+                </tr>
+              </thead>
+              <tbody id="activeTransfersBody">
+                <tr><td colspan="5" class="empty-state">No files are uploading. Start a sync when ready.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="dash-lower">
+          <div class="console-panel">
+            <div class="block-head">
+              <h2>Mapped folders</h2>
+              <div class="block-meta">
+                <span class="figure-note" id="folderSummaryMeta">0 folders</span>
+                <button type="button" class="btn btn--sm" id="btnManageFolders">Manage</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="overview-table">
+                <thead>
+                  <tr>
+                    <th>Local folder</th>
+                    <th>Drive path</th>
+                    <th>State</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="overviewFoldersBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="console-panel">
+            <div class="block-head">
+              <h2>Activity</h2>
+              <div class="seg-tabs" role="tablist" aria-label="Activity details">
+                <button type="button" class="seg-btn" role="tab" data-activity="history" aria-selected="true">Recent runs</button>
+                <button type="button" class="seg-btn" role="tab" data-activity="uploaded" aria-selected="false">
+                  Uploaded <span class="seg-count" id="uploadCountMeta">0</span>
+                </button>
+                <button type="button" class="seg-btn" role="tab" data-activity="skipped" aria-selected="false">
+                  Already on Drive <span class="seg-count" id="skipCountMeta">0</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="activity-filter-row">
+              <input class="input" id="inpActivitySearch" placeholder="Filter activity by file or message" autocomplete="off">
+            </div>
+
+            <div id="actHistoryPane">
+              <ul class="activity-list" id="historyList">
+                <li class="empty-state">Finished and paused copies appear here.</li>
+              </ul>
+            </div>
+
+            <div id="actUploadedPane" hidden>
+              <div class="activity-pane-head">
+                <p class="field-hint" id="uploadHint">New files, changed code updates, and dry-run previews appear here.</p>
+                <button type="button" class="btn btn--sm" id="btnRunPending" hidden>Upload pending changes</button>
+              </div>
+              <ul class="skip-list" id="uploadList">
+                <li class="empty-state">Uploaded and dry-run files appear here.</li>
+              </ul>
+            </div>
+
+            <div id="actSkippedPane" hidden>
+              <p class="field-hint" id="skipHint">Unchanged files stay on Drive. Modified code files upload automatically.</p>
+              <ul class="skip-list" id="skipList">
+                <li class="empty-state">Skipped files appear here while a sync runs.</li>
+              </ul>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -225,7 +271,7 @@
         </div>
 
         <div class="split">
-          <div class="block">
+          <div class="console-panel">
             <div class="figure-label">Account</div>
             <div class="figure figure--md" id="accActiveName">Not connected</div>
             <p class="field-hint" id="accClientType">No remote configured</p>
@@ -233,9 +279,10 @@
               <button type="button" class="btn btn--primary btn--sm" id="btnAddAccount">Connect Google account</button>
               <button type="button" class="btn btn--primary btn--sm" id="btnNewRemote" hidden>Add another account</button>
               <button type="button" class="btn btn--sm" id="btnRefreshQuota">Refresh storage</button>
+              <a class="btn btn--sm" href="https://drive.google.com/drive/my-drive" target="_blank" rel="noopener">Open Drive web</a>
             </div>
           </div>
-          <div class="block">
+          <div class="console-panel">
             <div class="figure-label">Storage</div>
             <div class="figure figure--md" id="quotaUsedText">0 GB used</div>
             <p class="field-hint" id="quotaFreeText">0 GB free</p>
@@ -245,10 +292,10 @@
           </div>
         </div>
 
-        <div class="block">
+        <div class="console-panel">
           <div class="block-head">
             <h2>Remotes</h2>
-            <span id="remoteCountMeta">0 remotes</span>
+            <span class="figure-note" id="remoteCountMeta">0 remotes</span>
           </div>
           <div class="table-wrap">
             <table>
@@ -265,7 +312,7 @@
           </div>
         </div>
 
-        <div class="block">
+        <div class="console-panel">
           <div class="block-head">
             <h2>OAuth client</h2>
             <span class="chip" id="clientModeChip">Shared rclone client</span>
@@ -298,14 +345,14 @@
               <a class="btn btn--sm" href="https://rclone.org/drive/#making-your-own-client-id" target="_blank" rel="noopener">Client id guide</a>
             </div>
             <div class="field field--full">
-              <p class="field-hint">Android client ids have no secret and will not complete the desktop sign-in. Create an OAuth client of type Desktop, then paste both values. Saving an account that already has a token does not start a new sign-in. Re-auth stays on each remote row.</p>
+              <p class="field-hint">Android client ids have no secret and will not complete the desktop sign-in. Create an OAuth client of type Desktop, then paste both values. Saving an account that already has a token does not start a new sign-in.</p>
             </div>
           </div>
         </div>
       </section>
 
       <section data-panel="folders" hidden>
-        <div class="block">
+        <div class="console-panel">
           <div class="block-head">
             <h2>Synced folders</h2>
             <button type="button" class="btn btn--primary btn--sm" id="btnAddFolder">Add folder</button>
@@ -317,6 +364,7 @@
                   <th>On</th>
                   <th>Local folder</th>
                   <th>Drive path</th>
+                  <th>Zip</th>
                   <th>Actions</th>
                 </tr>
               </thead>
@@ -324,7 +372,7 @@
             </table>
           </div>
         </div>
-        <div class="block">
+        <div class="console-panel">
           <div class="block-head">
             <h2>Exclusions</h2>
             <button type="button" class="btn btn--primary btn--sm" id="btnSaveExcludes">Save exclusions</button>
@@ -335,38 +383,46 @@
               <button type="button" class="btn btn--sm" data-exclude="**/build/**">build</button>
               <button type="button" class="btn btn--sm" data-exclude="**/cache/**">cache</button>
               <button type="button" class="btn btn--sm" data-exclude="**/*.log">logs</button>
+              <button type="button" class="btn btn--sm" data-exclude="*.tmp">*.tmp</button>
+              <button type="button" class="btn btn--sm" data-exclude="**/coverage/**">coverage</button>
+              <button type="button" class="btn btn--sm" data-exclude="**/.turbo/**">.turbo</button>
+              <button type="button" class="btn btn--sm" data-exclude="**/target/**">target</button>
             </div>
             <textarea class="textarea" id="txtExcludes" aria-label="Exclude patterns"></textarea>
-            <p class="field-hint">One pattern per line. A folder rule needs a leading **/ so nested copies such as frontend/node_modules are skipped. Documents, photos, source files, and database files are not excluded.</p>
+            <p class="field-hint">One pattern per line. A folder rule needs a leading **/ so nested copies such as frontend/node_modules are skipped. Source files, documents, and databases are never excluded by default.</p>
             <div class="row-actions">
               <button type="button" class="btn btn--sm" id="btnPreviewScan">Preview what would upload</button>
             </div>
             <p class="field-hint" id="previewNote">Preview counts local files after exclusions, before anything is sent.</p>
+            <ul class="skip-list" id="previewBreakdown" hidden></ul>
           </div>
         </div>
       </section>
 
       <section data-panel="review" hidden>
-        <div class="block">
+        <div class="console-panel">
           <div class="block-head">
             <h2>On Drive, not on this laptop</h2>
             <button type="button" class="btn btn--primary btn--sm" id="btnReviewScan">Review Drive-only files</button>
           </div>
           <div class="block-body">
-            <p class="field-hint" id="reviewLead">The upload sync is a one-way copy. It never deletes Drive files. This list is the only place a delete can start, and only the rows you check are moved to Drive trash.</p>
+            <p class="field-hint" id="reviewLead">The upload sync is a one-way copy and never deletes Drive files. This list is the only place a delete can start, and only the rows you check are moved to Drive trash.</p>
             <p class="review-status" id="reviewStatus" aria-live="polite">No review yet.</p>
             <p class="field-hint" id="reviewWarning" hidden></p>
           </div>
         </div>
-        <div class="block" id="reviewWork">
+        <div class="console-panel" id="reviewWork">
           <div class="review-tools">
-            <label class="search-label" for="inpReviewSearch">Filter by name or path</label>
-            <input class="input" id="inpReviewSearch" placeholder="Filter as you type" autocomplete="off">
+            <div class="review-search-wrap">
+              <label class="search-label" for="inpReviewSearch">Filter</label>
+              <input class="input" id="inpReviewSearch" placeholder="Filter by name or path" autocomplete="off">
+            </div>
             <div class="row-actions">
-              <button type="button" class="btn btn--sm" id="btnSelectShown">Select all shown</button>
+              <button type="button" class="btn btn--sm" id="btnSelectShown">Select shown</button>
               <button type="button" class="btn btn--sm" id="btnSelectNone">Select none</button>
               <button type="button" class="btn btn--sm" id="btnKeepDrive">Keep on Drive</button>
-              <button type="button" class="btn btn--danger btn--sm" id="btnTrashSelected">Delete selected from Drive</button>
+              <button type="button" class="btn btn--sm" id="btnRestoreSelected" disabled>Restore to PC</button>
+              <button type="button" class="btn btn--danger btn--sm" id="btnTrashSelected">Delete selected</button>
             </div>
             <p class="figure-note" id="reviewCounts">0 shown, 0 selected</p>
           </div>
@@ -413,7 +469,7 @@
                 <label for="bakLocal">Save on this PC</label>
                 <div class="field-inline">
                   <input class="input" id="bakLocal" placeholder="Choose a folder on this PC">
-                  <button type="button" class="btn btn--sm" id="btnBakBrowse">Browse...</button>
+                  <button type="button" class="btn btn--sm" id="btnBakBrowse">Browse…</button>
                 </div>
               </div>
             </div>
@@ -446,13 +502,17 @@
               </div>
             </div>
             <p class="field-hint">Pasting a file onto this letter uploads it to Drive. Copying a file out saves it to this PC. Turning the letter off only unmounts it.</p>
+            <label class="checkbox-row">
+              <input type="checkbox" id="chkMountAuto">
+              <span>Automatically mount this drive letter when DriveSync starts</span>
+            </label>
             <p class="field-hint" id="vfsCacheNote">Drive-letter cache: not measured yet.</p>
             <p class="callout" id="mountNote" hidden></p>
             <div class="library-actions">
               <button type="button" class="btn btn--primary btn--sm" id="btnMountOn">Turn drive letter on</button>
               <button type="button" class="btn btn--sm" id="btnMountOff" disabled>Turn drive letter off</button>
               <button type="button" class="btn btn--sm" id="btnMountOpen" hidden>Open drive</button>
-              <button type="button" class="btn btn--sm" id="btnClearCache">Clear drive-letter cache</button>
+              <button type="button" class="btn btn--sm" id="btnClearCache">Clear cache</button>
             </div>
           </div>
 
@@ -469,6 +529,10 @@
               <button type="button" class="btn btn--sm" id="btnDriveRefresh">Refresh</button>
               <button type="button" class="btn btn--sm" id="btnDriveUseDownload">Use for download</button>
               <button type="button" class="btn btn--sm" id="btnDriveUseMount">Use for drive letter</button>
+              <a class="btn btn--sm" href="https://drive.google.com/drive/my-drive" target="_blank" rel="noopener">Open Drive web</a>
+            </div>
+            <div class="library-search-row">
+              <input class="input" id="inpDriveSearch" placeholder="Filter items in the current folder" autocomplete="off">
             </div>
             <p class="field-hint" id="driveListNote"></p>
             <div class="drive-list" id="driveList"></div>
@@ -477,16 +541,19 @@
       </section>
 
       <section data-panel="logs" hidden>
-        <div class="block">
+        <div class="console-panel">
           <div class="log-toolbar">
             <div class="filter-group" role="group" aria-label="Log filter">
               <button type="button" class="btn btn--sm btn--primary" data-logfilter="all">All</button>
               <button type="button" class="btn btn--sm" data-logfilter="upload">Uploaded</button>
+              <button type="button" class="btn btn--sm" data-logfilter="skip">Already on Drive</button>
               <button type="button" class="btn btn--sm" data-logfilter="error">Errors</button>
               <button type="button" class="btn btn--sm" data-logfilter="notice">Notices</button>
             </div>
             <div class="row-actions">
               <input class="input log-search" id="inpLogSearch" placeholder="Filter by file or message">
+              <button type="button" class="btn btn--sm" id="btnCopyLogs">Copy visible</button>
+              <button type="button" class="btn btn--sm" id="btnClearLogView">Clear view</button>
               <button type="button" class="btn btn--sm" id="btnOpenLogs">Open log folder</button>
             </div>
           </div>
@@ -495,121 +562,152 @@
       </section>
 
       <section data-panel="settings" hidden>
-        <div class="block">
+        <div class="console-panel">
           <div class="block-head">
-            <h2>Upload speed</h2>
+            <h2>Sync and speed settings</h2>
             <button type="button" class="btn btn--primary btn--sm" id="btnSaveSettings">Save settings</button>
           </div>
-          <div class="form-grid">
-            <div class="field field--full">
-              <p class="field-hint" id="speedExplain">Google Drive commits each new small file one at a time, about 6 to 8 files a second, no matter how many workers you add. More than 16 files at once also forces the chunk down to 32 or 64 MB, which means several extra HTTP calls on every large file. Balanced is 12 files and 128 MB. Large files use 8 and 256 MB. High concurrency is 24 and 64 MB.</p>
-              <div class="preset-row">
-                <button type="button" class="btn btn--sm" data-preset="12,128">Balanced · 12 and 128 MB</button>
-                <button type="button" class="btn btn--sm" data-preset="8,256">Large files · 8 and 256 MB</button>
-                <button type="button" class="btn btn--sm" data-preset="24,64">High concurrency · 24 and 64 MB</button>
+          <div class="settings-stack">
+            <div class="settings-group">
+              <div class="settings-group-head">
+                <h3>Comparison and code change detection</h3>
+                <span class="field-hint">Controls when a modified local file replaces the copy on Drive</span>
               </div>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="selCompare">Already on Drive when</label>
+                  <select class="select" id="selCompare">
+                    <option value="modtime">Size + modified time (recommended for code)</option>
+                    <option value="checksum">Size + MD5 checksum (exact content check)</option>
+                    <option value="size">Size only (skips same-size edits)</option>
+                  </select>
+                  <p class="field-hint" id="compareHint">Checks size and modified timestamp (with MD5 verify if times differ). Any saved code edit uploads again, even if the byte length did not change.</p>
+                </div>
+                <div class="field">
+                  <label for="selOrder">Upload order</label>
+                  <select class="select" id="selOrder">
+                    <option value="size,descending">Large files first</option>
+                    <option value="mixed">Mixed sizes</option>
+                    <option value="size,ascending">Small files first</option>
+                    <option value="none">Leave order unchanged</option>
+                  </select>
+                  <p class="field-hint">Choose whether large archives or small source files start first.</p>
+                </div>
+                <div class="field">
+                  <label for="numMinAge">Skip files changed in the last N minutes</label>
+                  <input class="input" id="numMinAge" type="number" min="0" max="1440" value="0">
+                  <p class="field-hint">0 uploads immediately after saving. Set 1 or more if a tool keeps files open while writing.</p>
+                </div>
+                <div class="field">
+                  <label>Live change watching</label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="chkWatch">
+                    <span>Watch mapped folders and upload code/file changes after a 12-second pause</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="chkVerbose" checked disabled>
+                    <span>Record Already on Drive file names (always on)</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-group">
+              <div class="settings-group-head">
+                <h3>Transfer workers and chunking</h3>
+                <div class="preset-row">
+                  <button type="button" class="btn btn--sm" data-preset="12,128">Balanced (12 files, 128 MB)</button>
+                  <button type="button" class="btn btn--sm" data-preset="8,256">Large files (8 files, 256 MB)</button>
+                  <button type="button" class="btn btn--sm" data-preset="24,64">High concurrency (24 files, 64 MB)</button>
+                </div>
+              </div>
+              <p class="field-hint" id="speedExplain">Google Drive commits new small files at roughly 6 to 8 files a second regardless of worker count. Above 16 files at once, chunks are capped so files times chunk stays within 2 GB.</p>
               <p class="callout callout--bad" id="settingsError" hidden></p>
               <p class="field-hint" id="chunkExplain">Chunk size is lowered when transfers times chunk would pass 2 GB.</p>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="numTransfers">Files at once</label>
+                  <input class="input" id="numTransfers" type="number" min="1" max="64" value="16">
+                </div>
+                <div class="field">
+                  <label for="numCheckers">Checkers</label>
+                  <input class="input" id="numCheckers" type="number" min="4" max="64" value="32">
+                </div>
+                <div class="field">
+                  <label for="selChunkSize">Drive chunk size</label>
+                  <select class="select" id="selChunkSize">
+                    <option value="32">32 MB</option>
+                    <option value="64">64 MB</option>
+                    <option value="128" selected>128 MB</option>
+                    <option value="256">256 MB</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="numPacer">Pacer minimum sleep (ms)</label>
+                  <input class="input" id="numPacer" type="number" min="1" max="500" value="10">
+                </div>
+                <div class="field">
+                  <label for="numTps">Transactions per second</label>
+                  <input class="input" id="numTps" type="number" min="0" max="100" value="0">
+                  <p class="field-hint">0 leaves the API rate limit off.</p>
+                </div>
+              </div>
             </div>
-            <div class="field">
-              <label for="numTransfers">Files at once</label>
-              <input class="input" id="numTransfers" type="number" min="1" max="64" value="16">
-              <p class="field-hint">Above 16 files, each chunk is clamped so files × chunk stays under 2 GB, and the read-ahead buffer drops to 8 MB.</p>
-            </div>
-            <div class="field">
-              <label for="numCheckers">Checkers</label>
-              <input class="input" id="numCheckers" type="number" min="4" max="64" value="32">
-            </div>
-            <div class="field">
-              <label for="selChunkSize">Drive chunk size</label>
-              <select class="select" id="selChunkSize">
-                <option value="32">32 MB</option>
-                <option value="64">64 MB</option>
-                <option value="128" selected>128 MB</option>
-                <option value="256">256 MB</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="numPacer">Pacer minimum sleep (ms)</label>
-              <input class="input" id="numPacer" type="number" min="1" max="500" value="10">
-              <p class="field-hint">10 ms is the short pause between Drive API calls.</p>
-            </div>
-            <div class="field">
-              <label for="numTps">Transactions per second</label>
-              <input class="input" id="numTps" type="number" min="0" max="100" value="0">
-              <p class="field-hint">0 leaves the limit off. There is no bandwidth cap.</p>
-            </div>
-            <div class="field">
-              <label for="selOrder">Upload order</label>
-              <select class="select" id="selOrder">
-                <option value="size,descending">Large files first</option>
-                <option value="mixed">Mixed sizes</option>
-                <option value="size,ascending">Small files first</option>
-                <option value="none">Leave order unchanged</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="selCompare">Already on Drive when</label>
-              <select class="select" id="selCompare">
-                <option value="size">Same size (fastest)</option>
-                <option value="modtime">Same size and modified time</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="numBwlimit">Upload cap (MB/s)</label>
-              <input class="input" id="numBwlimit" type="number" min="0" max="1024" value="0">
-              <p class="field-hint">0 leaves the cap off.</p>
-            </div>
-            <div class="field">
-              <label for="numQuietStart">Quiet hours from</label>
-              <input class="input" id="numQuietStart" type="number" min="0" max="23" value="22">
-            </div>
-            <div class="field">
-              <label for="numQuietEnd">Quiet hours until</label>
-              <input class="input" id="numQuietEnd" type="number" min="0" max="23" value="7">
-            </div>
-            <div class="field">
-              <label for="numQuietCap">Quiet-hours cap (MB/s)</label>
-              <input class="input" id="numQuietCap" type="number" min="0" max="1024" value="1">
-            </div>
-            <div class="field field--full">
-              <label class="checkbox-row">
-                <input type="checkbox" id="chkQuiet">
-                <span>Use the quiet-hours cap during those hours</span>
-              </label>
-              <label class="checkbox-row">
-                <input type="checkbox" id="chkMetered">
-                <span>Pause uploads on a metered network</span>
-              </label>
-              <label class="checkbox-row">
-                <input type="checkbox" id="chkVerbose">
-                <span>Verbose skip list in the session log</span>
-              </label>
-              <label class="checkbox-row">
-                <input type="checkbox" id="chkWatch">
-                <span>Watch folders and upload changes after a short pause</span>
-              </label>
-              <label class="checkbox-row">
-                <input type="checkbox" id="chkPipeline">
-                <span>Upload the next folder at the same time, with a small worker set and its own checkpoint</span>
-              </label>
-              <label class="checkbox-row">
-                <input type="checkbox" id="chkHourly">
-                <span>Run a one-way sync every hour</span>
-              </label>
-              <label class="checkbox-row">
-                <input type="checkbox" id="chkAutostart">
-                <span>Start DriveSync in the tray at login</span>
-              </label>
-              <label class="checkbox-row">
-                <input type="checkbox" id="chkResume" checked>
-                <span>After a pause, shutdown, or lost network, continue the same copy when DriveSync starts</span>
-              </label>
-            </div>
-            <div class="field">
-              <label for="numMinAge">Skip files changed in the last N minutes</label>
-              <input class="input" id="numMinAge" type="number" min="0" max="1440" value="0">
-              <p class="field-hint">0 copies a file as soon as it is saved. A few minutes avoids uploading a file that is still open.</p>
+
+            <div class="settings-group">
+              <div class="settings-group-head">
+                <h3>Bandwidth, quiet hours, and automation</h3>
+                <span class="field-hint">Background scheduling and network protection</span>
+              </div>
+              <div class="form-grid">
+                <div class="field">
+                  <label for="numBwlimit">Upload cap (MB/s)</label>
+                  <input class="input" id="numBwlimit" type="number" min="0" max="1024" value="0">
+                  <p class="field-hint">0 leaves upload speed uncapped.</p>
+                </div>
+                <div class="field">
+                  <label for="numQuietCap">Quiet-hours cap (MB/s)</label>
+                  <input class="input" id="numQuietCap" type="number" min="0" max="1024" value="1">
+                </div>
+                <div class="field">
+                  <label for="numQuietStart">Quiet hours from</label>
+                  <input class="input" id="numQuietStart" type="number" min="0" max="23" value="22">
+                </div>
+                <div class="field">
+                  <label for="numQuietEnd">Quiet hours until</label>
+                  <input class="input" id="numQuietEnd" type="number" min="0" max="23" value="7">
+                </div>
+                <div class="field field--full">
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="chkQuiet">
+                    <span>Use the quiet-hours cap during those hours</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="chkMetered">
+                    <span>Pause uploads on a metered network</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="chkPipeline">
+                    <span>Prepare the next folder in parallel while the current folder uploads</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="chkHourly">
+                    <span>Run a one-way sync every hour</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="chkAutostart">
+                    <span>Start DriveSync in the tray at login</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="chkResume" checked>
+                    <span>Continue interrupted syncs automatically when DriveSync starts</span>
+                  </label>
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="chkNotify" checked>
+                    <span>Show desktop notification when sync finishes or pauses</span>
+                  </label>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -628,6 +726,6 @@
       <button type="button" class="btn btn--danger btn--sm" id="btnConfirmTrash">Move to trash</button>
     </div>
   </dialog>
-  <script src="./app.js?v=22"></script>
+  <script src="./app.js?v=24"></script>
 </body>
 </html>

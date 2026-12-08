@@ -5,5 +5,12 @@
 **/.next/**
 **/__pycache__/**
 **/.tmp.driveupload/**
+**/.pytest_cache/**
+**/.ruff_cache/**
+**/.data/**
+**/.terraform/**
+**/dist/**
+**/build/**
+**/*.egg-info/**
 Thumbs.db
 desktop.ini

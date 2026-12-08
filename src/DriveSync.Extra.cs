@@ -138,13 +138,25 @@ namespace DriveSyncApp
         private static string NormalizeCompare(string value)
         {
             string c = (value ?? "").Trim().ToLowerInvariant();
-            if (c == "modtime" || c == "size+modtime" || c == "modtime+size") return "modtime";
-            return "size";
+            if (c == "size" || c == "size-only" || c == "sizeonly") return "size";
+            if (c == "checksum" || c == "md5" || c == "hash" || c == "size+checksum" || c == "size+md5") return "checksum";
+            return "modtime";
+        }
+
+        private static string CompareLabel()
+        {
+            string mode = NormalizeCompare(_config.compareMode);
+            if (mode == "checksum") return "size+md5";
+            if (mode == "size") return "size-only";
+            return "size+modtime";
         }
 
         private static string CompareArg()
         {
-            return NormalizeCompare(_config.compareMode) == "modtime" ? "" : " --size-only";
+            string mode = NormalizeCompare(_config.compareMode);
+            if (mode == "checksum") return " --checksum";
+            if (mode == "size") return " --size-only";
+            return "";
         }
 
         private static bool InQuietHours()
@@ -311,6 +323,61 @@ namespace DriveSyncApp
             return "";
         }
 
+        private static bool IsIgnoredWatchPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return true;
+            string p = path.Replace('/', '\\').ToLowerInvariant();
+            string[] noise = new string[] {
+                "\\node_modules\\", "\\.git\\", "\\.next\\", "\\__pycache__\\",
+                "\\.venv", "\\venv\\", "\\.data\\", "\\.pytest_cache\\", "\\.ruff_cache\\",
+                "\\dist\\", "\\build\\", ".egg-info\\", "\\thumbs.db", "\\desktop.ini",
+                "\\.tmp.driveupload\\"
+            };
+            for (int i = 0; i < noise.Length; i++)
+            {
+                if (p.IndexOf(noise[i], StringComparison.Ordinal) >= 0) return true;
+            }
+            return false;
+        }
+
+        private static bool ShouldIgnoreWatchEvent(FolderMapping folder, string fullPath, List<string> patterns)
+        {
+            if (string.IsNullOrEmpty(fullPath)) return true;
+            if (!string.IsNullOrEmpty(LogsDir))
+            {
+                try
+                {
+                    string logsFull = Path.GetFullPath(LogsDir).TrimEnd('\\') + "\\";
+                    string candFull = Path.GetFullPath(fullPath);
+                    if (candFull.StartsWith(logsFull, StringComparison.OrdinalIgnoreCase)) return true;
+                }
+                catch { }
+            }
+            if (IsIgnoredWatchPath(fullPath)) return true;
+            if (folder != null && !string.IsNullOrEmpty(folder.localPath) && patterns != null && patterns.Count > 0)
+            {
+                string rel = StripOneRoot(fullPath, folder.localPath);
+                if (rel.Length > 0 && IsExcludedRel(rel, patterns)) return true;
+            }
+            return false;
+        }
+
+        private static void InvalidateCheckpointFolder(FolderMapping folder)
+        {
+            if (folder == null) return;
+            string key = FolderKey(folder);
+            lock (StateLock)
+            {
+                if (_checkpoint != null && _checkpoint.done != null && _checkpoint.done.Count > 0)
+                {
+                    int removed = _checkpoint.done.RemoveAll(delegate(string d) {
+                        return string.Equals(d, key, StringComparison.OrdinalIgnoreCase);
+                    });
+                    if (removed > 0 && _checkpoint.resumable) SaveCheckpointUnsafe();
+                }
+            }
+        }
+
         private static void SetupFolderWatchers()
         {
             try
@@ -322,17 +389,29 @@ namespace DriveSyncApp
                 }
                 _folderWatchers.Clear();
                 if (!_config.watchFolders || _config.folders == null) return;
+                var patterns = LoadExcludePatterns();
                 foreach (FolderMapping folder in _config.folders)
                 {
                     if (folder == null || !folder.enabled || string.IsNullOrEmpty(folder.localPath) || !Directory.Exists(folder.localPath)) continue;
+                    FolderMapping captured = folder;
                     var watch = new FileSystemWatcher(folder.localPath);
                     watch.IncludeSubdirectories = true;
                     watch.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size;
-                    FileSystemEventHandler onChange = delegate { ScheduleWatchedSync(); };
+                    FileSystemEventHandler onChange = delegate(object sender, FileSystemEventArgs e)
+                    {
+                        if (e.ChangeType == WatcherChangeTypes.Deleted) return;
+                        if (ShouldIgnoreWatchEvent(captured, e.FullPath, patterns)) return;
+                        InvalidateCheckpointFolder(captured);
+                        ScheduleWatchedSync();
+                    };
                     watch.Created += onChange;
                     watch.Changed += onChange;
-                    watch.Deleted += onChange;
-                    watch.Renamed += delegate { ScheduleWatchedSync(); };
+                    watch.Renamed += delegate(object sender, RenamedEventArgs e)
+                    {
+                        if (ShouldIgnoreWatchEvent(captured, e.FullPath, patterns)) return;
+                        InvalidateCheckpointFolder(captured);
+                        ScheduleWatchedSync();
+                    };
                     watch.EnableRaisingEvents = true;
                     _folderWatchers.Add(watch);
                 }
@@ -345,20 +424,27 @@ namespace DriveSyncApp
             try
             {
                 if (_watchTimer != null) _watchTimer.Dispose();
+                // 12s debounce: batch rapid multi-file saves while syncing edits promptly.
                 _watchTimer = new System.Threading.Timer(delegate
                 {
                     try
                     {
                         if (_shuttingDown || !_config.watchFolders) return;
-                        if (_sync.running || _stopRequested)
+                        if (_userHold || _stopRequested || AutoStartBlocked())
+                        {
+                            _watchRestart = false;
+                            return;
+                        }
+                        if (_sync.running)
                         {
                             _watchRestart = true;
                             return;
                         }
-                        StartSync(false, false);
+                        _stopRequested = false;
+                        StartSync(false, false, false);
                     }
                     catch { }
-                }, null, 15000, Timeout.Infinite);
+                }, null, 12000, Timeout.Infinite);
             }
             catch { }
         }
@@ -375,7 +461,8 @@ namespace DriveSyncApp
                     { "capped", _preview.capped },
                     { "error", _preview.error ?? "" },
                     { "largest", _preview.largest ?? new List<string>() },
-                    { "busiest", _preview.busiest ?? new List<string>() }
+                    { "busiest", _preview.busiest ?? new List<string>() },
+                    { "perFolder", _preview.perFolder ?? new List<string>() }
                 };
             }
         }
@@ -407,6 +494,7 @@ namespace DriveSyncApp
                 _preview.capped = false;
                 _preview.largest = new List<string>();
                 _preview.busiest = new List<string>();
+                _preview.perFolder = new List<string>();
             }
             if (roots.Count == 0)
             {
@@ -426,8 +514,11 @@ namespace DriveSyncApp
                 bool capped = false;
                 var sizeRank = new List<KeyValuePair<string, long>>();
                 var countRank = new List<KeyValuePair<string, long>>();
+                var perFolderList = new List<string>();
                 foreach (string root in roots)
                 {
+                    long rootFiles = 0;
+                    long rootBytes = 0;
                     string[] dirs;
                     try { dirs = Directory.GetDirectories(root); }
                     catch { continue; }
@@ -440,22 +531,32 @@ namespace DriveSyncApp
                         WalkPreview(dir, name, patterns, ref subFiles, ref subBytes, ref files, ref capped);
                         files += subFiles;
                         bytes += subBytes;
+                        rootFiles += subFiles;
+                        rootBytes += subBytes;
                         sizeRank.Add(new KeyValuePair<string, long>(name, subBytes));
                         countRank.Add(new KeyValuePair<string, long>(name, subFiles));
                         if (capped) break;
                     }
-                    if (capped) break;
-                    try
+                    if (!capped)
                     {
-                        foreach (string file in Directory.GetFiles(root))
+                        try
                         {
-                            string name = Path.GetFileName(file);
-                            if (IsExcludedRel(name, patterns)) continue;
-                            files++;
-                            try { bytes += new FileInfo(file).Length; } catch { }
+                            foreach (string file in Directory.GetFiles(root))
+                            {
+                                string name = Path.GetFileName(file);
+                                if (IsExcludedRel(name, patterns)) continue;
+                                files++;
+                                rootFiles++;
+                                long fLen = 0;
+                                try { fLen = new FileInfo(file).Length; } catch { }
+                                bytes += fLen;
+                                rootBytes += fLen;
+                            }
                         }
+                        catch { }
                     }
-                    catch { }
+                    perFolderList.Add(root + " — " + rootFiles + " files (" + FormatBytesShort(rootBytes) + ")");
+                    if (capped) break;
                 }
                 sizeRank.Sort(delegate (KeyValuePair<string, long> a, KeyValuePair<string, long> b) { return b.Value.CompareTo(a.Value); });
                 countRank.Sort(delegate (KeyValuePair<string, long> a, KeyValuePair<string, long> b) { return b.Value.CompareTo(a.Value); });
@@ -467,6 +568,7 @@ namespace DriveSyncApp
                     _preview.capped = capped;
                     _preview.largest = RankLines(sizeRank, true);
                     _preview.busiest = RankLines(countRank, false);
+                    _preview.perFolder = perFolderList;
                 }
             }
             catch (Exception ex)
@@ -770,6 +872,7 @@ namespace DriveSyncApp
             int chunkUsed = EffectiveChunkMb(sideTransfers, chunkMb);
             string target = remote + ":" + fm.remotePath;
             string logFile = Path.Combine(LogsDir, "sync_side.jsonl");
+            try { if (File.Exists(logFile)) File.Delete(logFile); } catch { }
             string args = BuildCopyArgs(fm.localPath, target, sideTransfers, Math.Min(checkers, 8), chunkUsed, pacerMs, tpsLimit, minAge, logFile, false, null, false);
             _sideFolderKey = key;
             var thread = new Thread((ThreadStart)delegate
@@ -788,7 +891,8 @@ namespace DriveSyncApp
                         _sideRclone = null;
                         if (proc.ExitCode == 0 && !_stopRequested)
                         {
-                            MarkFolderDone(key, next, folders.Count, fm);
+                            ConsumeSideFolderLog(logFile, fm.localPath);
+                            MarkSideFolderDone(key);
                             AddLog("info", "Finished the overlapping folder " + fm.localPath + ".");
                         }
                     }
@@ -894,5 +998,6 @@ namespace DriveSyncApp
         public string error = "";
         public List<string> largest = new List<string>();
         public List<string> busiest = new List<string>();
+        public List<string> perFolder = new List<string>();
     }
 }

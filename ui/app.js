@@ -1,13 +1,24 @@
 (function () {
   var currentTab = "dashboard";
+  var activityTab = "history";
+  var activityQuery = "";
+  var driveQuery = "";
   var logFilter = "all";
   var logSearch = "";
   var lastLogId = 0;
+  var clearedBeforeLogId = 0;
+  var lastVisibleLogs = [];
   var logRows = [];
   var latestState = null;
-  var dirty = { excludes: false, settings: false, auth: false };
+  var dirty = { excludes: false, settings: false, auth: false, mount: false };
   var foldersSignature = "";
+  var overviewFoldersSig = "";
+  var accountsSignature = "";
+  var historySignature = "";
+  var uploadSignature = "";
+  var skipSignature = "";
   var themeApplied = false;
+  var lastReviewAction = "";
   var reviewItems = [];
   var reviewSeenAt = "";
   var dismissed = {};
@@ -81,6 +92,31 @@
     }
   }
 
+  function compareLabel(mode) {
+    var m = String(mode || "modtime").toLowerCase();
+    if (m === "checksum" || m === "md5" || m === "size+md5") return "Size + MD5 checksum";
+    if (m === "size" || m === "size-only") return "Size only";
+    return "Size + modified time";
+  }
+
+  function compareHintText(mode) {
+    var m = String(mode || "modtime").toLowerCase();
+    if (m === "checksum" || m === "md5" || m === "size+md5") {
+      return "Compares size and MD5 content hash. Any single-byte code edit is uploaded even if file size and timestamp stay the same.";
+    }
+    if (m === "size" || m === "size-only") {
+      return "Fastest metadata scan, but skips files when byte length matches. Same-size code edits will not upload in this mode.";
+    }
+    return "Checks size and modified timestamp (with MD5 verify if times differ). Any saved code edit uploads again, even if the byte length did not change.";
+  }
+
+  function updateCompareHint() {
+    var sel = $("selCompare");
+    var hint = $("compareHint");
+    if (!sel || !hint) return;
+    hint.textContent = compareHintText(sel.value);
+  }
+
   function notify(title, detail, kind) {
     var host = $("toasts");
     if (!host) return;
@@ -135,15 +171,6 @@
     return chunk;
   }
 
-  document.body.addEventListener("click", function (ev) {
-    var btn = ev.target.closest ? ev.target.closest("button") : null;
-    if (!btn || btn.disabled) return;
-    if (btn.hasAttribute("data-tab") || btn.hasAttribute("data-logfilter") || btn.hasAttribute("data-preset") || btn.hasAttribute("data-bak-remote")) return;
-    var name = (btn.getAttribute("data-orig") || btn.textContent || "").replace(/\s+/g, " ").trim();
-    if (!name || name.length > 60) return;
-    notify(name, "Button pressed.");
-  });
-
   function switchTab(tab) {
     if (!tab) tab = "dashboard";
     currentTab = tab;
@@ -166,22 +193,82 @@
     if (tab === "review") renderReviewList();
   }
 
+  function switchActivityTab(mode) {
+    activityTab = (mode === "skipped" || mode === "uploaded") ? mode : "history";
+    document.querySelectorAll("[data-activity]").forEach(function (btn) {
+      btn.setAttribute("aria-selected", btn.getAttribute("data-activity") === activityTab ? "true" : "false");
+    });
+    if ($("actHistoryPane")) $("actHistoryPane").hidden = activityTab !== "history";
+    if ($("actUploadedPane")) $("actUploadedPane").hidden = activityTab !== "uploaded";
+    if ($("actSkippedPane")) $("actSkippedPane").hidden = activityTab !== "skipped";
+  }
+
   document.querySelectorAll("[data-tab]").forEach(function (btn) {
     btn.addEventListener("click", function () {
       switchTab(btn.getAttribute("data-tab"));
     });
   });
+
+  document.querySelectorAll("[data-activity]").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      switchActivityTab(btn.getAttribute("data-activity"));
+    });
+  });
+
+  if ($("inpActivitySearch")) {
+    $("inpActivitySearch").addEventListener("input", function () {
+      activityQuery = ($("inpActivitySearch").value || "").trim().toLowerCase();
+      if (latestState) renderActivityPanes(latestState);
+    });
+  }
+  if ($("btnRunPending")) {
+    $("btnRunPending").addEventListener("click", function () {
+      api("POST", "/api/sync/start", { dryRun: false, fresh: false }).then(pollState);
+    });
+  }
+  if ($("overviewFoldersBody")) {
+    $("overviewFoldersBody").addEventListener("click", function (ev) {
+      var syncBtn = ev.target.closest ? ev.target.closest("[data-ov-sync]") : null;
+      if (syncBtn) {
+        var lpSync = syncBtn.getAttribute("data-ov-sync") || "";
+        if (!lpSync) return;
+        flashButton(syncBtn, "Starting");
+        api("POST", "/api/folders/sync-one", { localPath: lpSync }).then(pollState);
+        return;
+      }
+      var openBtn = ev.target.closest ? ev.target.closest("[data-ov-open]") : null;
+      if (openBtn) {
+        var lpOpen = openBtn.getAttribute("data-ov-open") || "";
+        if (!lpOpen) return;
+        flashButton(openBtn, "Opening");
+        api("POST", "/api/folders/open", { localPath: lpOpen });
+      }
+    });
+  }
+
+  if ($("btnManageFolders")) {
+    $("btnManageFolders").addEventListener("click", function () { switchTab("folders"); });
+  }
+  if ($("btnCompareStatus")) {
+    $("btnCompareStatus").addEventListener("click", function () {
+      switchTab("settings");
+      setTimeout(function () {
+        if ($("selCompare")) $("selCompare").focus();
+      }, 60);
+    });
+  }
+
   window.addEventListener("hashchange", function () {
     switchTab((location.hash || "#dashboard").replace("#", ""));
   });
 
   function updateThemeButton() {
-    var mode = document.documentElement.getAttribute("data-mode") || "light";
+    var mode = document.documentElement.getAttribute("data-mode") || "dark";
     $("btnTheme").textContent = mode === "dark" ? "Light theme" : "Dark theme";
   }
 
   $("btnTheme").addEventListener("click", function () {
-    var cur = document.documentElement.getAttribute("data-mode") || "light";
+    var cur = document.documentElement.getAttribute("data-mode") || "dark";
     var next = cur === "dark" ? "light" : "dark";
     document.documentElement.setAttribute("data-mode", next);
     try { localStorage.setItem("drivesync_mode", next); } catch (e) {}
@@ -245,8 +332,8 @@
     var h = canvas.height;
     ctx.clearRect(0, 0, w, h);
     var styles = getComputedStyle(document.documentElement);
-    var accent = styles.getPropertyValue("--color-accent").trim() || "#000";
-    var rule = styles.getPropertyValue("--color-rule").trim() || "#ccc";
+    var cool = styles.getPropertyValue("--color-cool").trim() || "#6eb6ff";
+    var rule = styles.getPropertyValue("--color-rule").trim() || "#333";
     ctx.strokeStyle = rule;
     ctx.lineWidth = 1;
     ctx.beginPath();
@@ -266,7 +353,7 @@
         y: h - 4 - ((n / max) * (h - 12))
       };
     });
-    ctx.strokeStyle = accent;
+    ctx.strokeStyle = cool;
     ctx.lineWidth = 2;
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
@@ -348,10 +435,10 @@
     items.forEach(function (it) {
       if (!Object.prototype.hasOwnProperty.call(dropSelected, it.name)) dropSelected[it.name] = true;
     });
+    if ($("failedBlock")) $("failedBlock").hidden = !items.length;
     $("failedCountMeta").textContent = items.length + (items.length === 1 ? " file" : " files");
     if (!items.length) {
-      $("failedList").innerHTML = "<li class=\"empty-state\">No failed files. A short network drop is retried on the same file.</li>";
-      if ($("dropNote")) $("dropNote").textContent = "These are connection drops, not corrupt files. The copy keeps going.";
+      $("failedList").innerHTML = "<li class=\"empty-state\">No failed files.</li>";
       return;
     }
     $("failedList").innerHTML = items.slice(-40).reverse().map(function (it) {
@@ -359,7 +446,7 @@
       var rel = redropRel(it.name);
       return "<li><label class=\"checkbox-row\"><input type=\"checkbox\" data-dropkey=\"" + esc(it.name) + "\" data-redrop=\"" + esc(rel) + "\"" + on + "><span><strong>" + esc(it.time) + "</strong> " + esc(it.name) + "</span></label></li>";
     }).join("");
-    if ($("dropNote")) $("dropNote").textContent = items.length + " file" + (items.length === 1 ? "" : "s") + " lost the connection to Google for a moment. They are tried again. Same-size files already on Drive stay skipped.";
+    if ($("dropNote")) $("dropNote").textContent = items.length + " file" + (items.length === 1 ? "" : "s") + " failed to copy. Select rows to re-upload into the same Drive folder.";
   }
 
   function workerSlot(tr) {
@@ -406,13 +493,15 @@
     });
 
     var waitingN = Math.max(0, uploading - sendingN - finishingN);
-    var meta = sendingN + " sending · " + finishingN + " finishing";
+    var meta = items.length
+      ? (sendingN + " sending, " + finishingN + " finishing" + (waitingN > 0 ? ", " + waitingN + " waiting" : ""))
+      : "0 active";
     if ($("activeCountMeta").textContent !== meta) $("activeCountMeta").textContent = meta;
 
     if (!items.length) {
       var msg = sync.running
-        ? "Comparing files. Matches stay on Drive and are not uploaded again."
-        : "No files are uploading. Start a sync when you are ready.";
+        ? "Comparing files against Drive. Changed files will queue here."
+        : "No files are uploading. Start a sync when ready.";
       var emptyCell = body.querySelector("[data-empty]");
       if (!emptyCell || body.children.length !== 1) {
         body.textContent = "";
@@ -485,7 +574,7 @@
       setCell(row._size, it.size);
       if (it.pct == null) {
         row._bar.hidden = true;
-        setCell(row._pct, "Size");
+        setCell(row._pct, "Comparing");
       } else {
         row._bar.hidden = false;
         var scale = "scaleX(" + (it.pct / 100) + ")";
@@ -514,12 +603,114 @@
     });
   }
 
+  function renderUploadLine(entry) {
+    var raw = String(entry || "");
+    var tag = "New";
+    var rest = raw;
+    var colon = raw.indexOf(": ");
+    if (colon > 0 && colon <= 12) {
+      tag = raw.slice(0, colon);
+      rest = raw.slice(colon + 2);
+    }
+    var low = tag.toLowerCase();
+    var cls = low === "updated" ? "chip chip--cool" : (low === "pending" ? "chip chip--accent" : "chip chip--ok");
+    return "<li><div class=\"upload-row\"><span class=\"" + cls + "\">" + esc(tag) + "</span><span class=\"upload-name\">" + highlight(rest, activityQuery) + "</span></div></li>";
+  }
+
+  function renderActivityPanes(s) {
+    s = s || {};
+    var sync = s.sync || {};
+    var q = activityQuery;
+    var history = s.history || [];
+    var filteredHist = q
+      ? history.filter(function (h) {
+          var txt = ((h.at || "") + " " + (h.kind || "") + " " + (h.text || "")).toLowerCase();
+          return txt.indexOf(q) >= 0;
+        })
+      : history;
+    var nextHistorySig = JSON.stringify({ q: q, rows: filteredHist.slice(0, 15) });
+    if (nextHistorySig !== historySignature) {
+      historySignature = nextHistorySig;
+      $("historyList").innerHTML = filteredHist.length
+        ? filteredHist.slice(0, 15).map(function (h) {
+            var kind = (h.kind || "run").toLowerCase();
+            var chipCls = kind === "completed" ? "chip chip--ok" : (kind === "paused" ? "chip chip--accent" : "chip");
+            var label = kind === "completed" ? "Done" : (kind === "paused" ? "Paused" : kind);
+            return "<li class=\"activity-row\">" +
+              "<span class=\"activity-time\">" + esc(h.at || "") + "</span>" +
+              "<span class=\"" + chipCls + "\">" + esc(label) + (h.resumed ? " (resumed)" : "") + "</span>" +
+              "<span class=\"activity-text\">" + highlight(h.text || "", q) + "</span>" +
+              "</li>";
+          }).join("")
+        : "<li class=\"empty-state\">" + (q ? "No matching recent runs." : "Finished and paused copies appear here.") + "</li>";
+    }
+
+    var uploaded = sync.uploadedFiles || [];
+    var uploadedCount = sync.uploadedListed != null ? sync.uploadedListed : uploaded.length;
+    if ($("uploadCountMeta")) $("uploadCountMeta").textContent = String(uploadedCount);
+    var shownUp = uploaded.slice(-300);
+    if (q) shownUp = shownUp.filter(function (n) { return String(n || "").toLowerCase().indexOf(q) >= 0; });
+    if ($("btnRunPending")) {
+      var hasDryPending = !sync.running && !!sync.dryRun && uploaded.length > 0;
+      $("btnRunPending").hidden = !hasDryPending;
+    }
+    var nextUploadSig = JSON.stringify({ q: q, running: !!sync.running, dry: !!sync.dryRun, count: uploadedCount, tail: shownUp.slice(-80) });
+    if ($("uploadList") && nextUploadSig !== uploadSignature) {
+      uploadSignature = nextUploadSig;
+      if ($("uploadHint")) {
+        $("uploadHint").textContent = sync.dryRun
+          ? "Dry run preview: these changed or new files will upload on the next real sync."
+          : "New files and modified code updates copied during this or the latest run.";
+      }
+      $("uploadList").innerHTML = shownUp.length
+        ? shownUp.slice().reverse().map(renderUploadLine).join("")
+        : "<li class=\"empty-state\">" + (q
+          ? "No matching uploaded or pending files."
+          : (sync.running ? "Watching for new or changed files to upload…" : "Uploaded and dry-run pending files appear here.")) + "</li>";
+    }
+
+    var skipped = sync.skipped != null ? sync.skipped : (sync.checks || 0);
+    var names = sync.skippedFiles || [];
+    var shown = names.slice(-500);
+    if (q) shown = shown.filter(function (n) { return String(n || "").toLowerCase().indexOf(q) >= 0; });
+    $("skipCountMeta").textContent = String(skipped);
+    var checkingNow = (sync.checking || []).filter(Boolean);
+    var nextSkipSig = JSON.stringify({
+      q: q,
+      running: !!sync.running,
+      skipped: skipped,
+      shown: shown.slice(-80),
+      checking: checkingNow.slice(0, 6)
+    });
+    if (nextSkipSig !== skipSignature) {
+      skipSignature = nextSkipSig;
+      $("skipList").innerHTML = shown.length
+        ? shown.slice().reverse().map(function (n) { return "<li>" + highlight(n, q) + "</li>"; }).join("")
+        : "<li class=\"empty-state\">" + (q
+          ? "No matching unchanged files."
+          : (sync.running
+            ? (checkingNow.length
+              ? ("Comparing now: " + checkingNow.slice(0, 6).map(function (c) { return esc(c); }).join(", ") + (checkingNow.length > 6 ? "…" : ""))
+              : "Comparing files. Matches appear here as Already on Drive.")
+            : "Skipped names from the last copy stay here until the next run.")) + "</li>";
+      if (!q && sync.running && checkingNow.length && shown.length) {
+        $("skipList").insertAdjacentHTML("afterbegin", "<li class=\"empty-state\">Checking now: " + checkingNow.slice(0, 4).map(function (c) { return esc(c); }).join(", ") + "</li>");
+      }
+      if (!q && names.length && skipped > names.length) {
+        $("skipList").insertAdjacentHTML("afterbegin", "<li class=\"empty-state\">Showing the latest " + names.length + " names out of " + skipped + " skipped.</li>");
+      }
+    }
+  }
+
   function renderState(s) {
     latestState = s;
     var connected = !!s.connected;
     var remoteExists = !!s.remoteExists;
     var sync = s.sync || {};
     var cfg = s.config || {};
+    var compareMode = cfg.compare || cfg.compareMode || "modtime";
+    var compareText = compareLabel(compareMode);
+
     if (!themeApplied) {
       themeApplied = true;
       var stored = null;
@@ -545,16 +736,17 @@
     var netOn = s.networkOnline !== false;
     $("netChip").textContent = netOn ? "Network online" : "Network offline";
     $("netChip").className = "chip " + (netOn ? "chip--ok" : "chip--bad");
-    function folderLine(sync) {
-      var total = Number(sync.folderTotal) || 0;
-      if (total > 0) return "Folder " + ((sync.folderIndex || 0) + 1) + " of " + total;
+
+    function folderLine(syncObj) {
+      var total = Number(syncObj.folderTotal) || 0;
+      if (total > 0) return "Folder " + ((syncObj.folderIndex || 0) + 1) + " of " + total;
       return "";
     }
     $("topSub").textContent = sync.waitingNetwork
-      ? ("Waiting for network. Continues at " + (sync.currentLocal || cp.currentLocal || "the same folder"))
+      ? ("Waiting for network at " + (sync.currentLocal || cp.currentLocal || "active folder"))
       : (sync.running
-        ? ("Copying " + (sync.currentLocal || "files") + (folderLine(sync) ? " · " + folderLine(sync) : ""))
-        : (resumable ? "Paused. Resume continues the unfinished copy." : "Tray agent is running. Uploads do not delete Drive files."));
+        ? ("Copying " + (sync.currentLocal || "files") + (folderLine(sync) ? " (" + folderLine(sync) + ")" : ""))
+        : (resumable ? "Paused mid-run. Resume continues the unfinished copy." : "One-way backup active. Drive files are never deleted on sync."));
 
     $("btnStart").hidden = !!sync.running;
     $("btnStart").textContent = resumable ? "Resume sync" : "Start sync";
@@ -580,6 +772,16 @@
       $("noticeBanner").hidden = true;
     }
 
+    if ($("btnCompareStatus")) {
+      $("btnCompareStatus").textContent = "Compare: " + compareText;
+      $("btnCompareStatus").className = "chip chip-action " + (compareMode === "size" ? "chip--accent" : "chip--cool");
+    }
+    if ($("skipHint")) {
+      $("skipHint").textContent = compareMode === "size"
+        ? "Same path and same size stayed on Drive. Switch to Size + modified time in Settings to upload same-size code edits."
+        : "Unchanged files stayed on Drive (" + compareText + "). Code and content edits upload automatically.";
+    }
+
     var uploading = (sync.transferring || []).length;
     var skipped = sync.skipped != null ? sync.skipped : (sync.checks || 0);
     var examined = (sync.checks || 0) + (sync.transfers || 0);
@@ -589,7 +791,9 @@
     var currentSpeed = Number(sync.currentSpeed);
     if (!(currentSpeed > 0)) currentSpeed = Number(sync.speed) || 0;
     var avgSpeed = sessionAvg || Number(sync.averageSpeed) || Number(sync.speed) || 0;
-    var pct = sync.totalBytes > 0 ? Math.min(100, Math.round((sync.bytes / sync.totalBytes) * 1000) / 10) : (sync.running ? 0 : 0);
+    var pct = sync.totalBytes > 0
+      ? Math.min(100, Math.round((sync.bytes / sync.totalBytes) * 1000) / 10)
+      : (!sync.running && !resumable && sync.lastCompleted ? 100 : 0);
 
     var sendingLive = 0;
     var finishingLive = 0;
@@ -598,7 +802,6 @@
       if (slot.finishing) finishingLive++;
       else if (slot.sending) sendingLive++;
     });
-    var waitingLive = Math.max(0, uploading - sendingLive - finishingLive);
     if (!window._filePace) window._filePace = { xfer: -1, bytes: -1, movedAt: 0 };
     var filePace = window._filePace;
     var xferNow = Number(sync.transfers) || 0;
@@ -617,48 +820,59 @@
     setText("statSpeed", fmtBytes(pace.shown) + "/s", true);
     if (speedEl) speedEl.classList.toggle("is-quiet", pace.quiet && !filesMoving && busyLive === 0);
     var shownSend = busyLive > 0 ? busyLive : pace.send;
-    var shownWait = Math.max(0, uploading - shownSend);
     var compareWorkers = cfg.checkers || 32;
-    var paceLine = shownSend + " of " + uploading + " upload workers are on a file (" + sendingLive + " sending, " + finishingLive + " finishing). " + compareWorkers + " compare workers run at the same time.";
-    if (sync.running && filesMoving && busyLive === 0) {
-      paceLine = "Upload workers are between small files, and the compare workers are still running. The copy has not stopped.";
-    } else if (sync.running && pace.quiet && busyLive === 0) {
-      paceLine = "Upload workers are waiting on Google for the next file. Compare workers keep running beside them.";
-    }
+    var paceLine = sync.running
+      ? (filesMoving && busyLive === 0
+        ? ("Between files, " + compareWorkers + " checkers active")
+        : (pace.quiet && busyLive === 0
+          ? ("Waiting on Drive, " + compareWorkers + " checkers running")
+          : (sendingLive + " sending, " + finishingLive + " finishing, " + compareWorkers + " checking")))
+      : (resumable ? "Copy paused, ready to resume" : "Idle, ready to compare and upload");
     setText("liveParallel", paceLine, true);
     setText("statBytes", fmtBytes(sync.bytes || 0));
-    $("statBytesOf").textContent = "of " + fmtBytes(sync.totalBytes || 0) + " queued to send";
+    $("statBytesOf").textContent = "of " + fmtBytes(sync.totalBytes || 0) + " queued";
     setText("statAvg", fmtBytes(avgSpeed) + "/s");
+
     var etaSec = sync.eta;
     var remainBytes = Math.max(0, (sync.totalBytes || 0) - sentBytes);
     if (sync.running && sessionAvg > 50 * 1024 && remainBytes > 0 && !(currentSpeed > 50 * 1024)) etaSec = remainBytes / sessionAvg;
-    $("statEta").textContent = sync.running
-      ? ("At the average pace, about " + fmtEta(etaSec) + " left. Elapsed " + fmtEta(sync.elapsedTime) + ". The big number is this second.")
-      : (sync.summaryReady ? "Last run is kept below until the next copy." : "Idle");
+    var etaText = "Idle";
+    if (sync.running) {
+      var etaValid = etaSec !== null && etaSec !== undefined && isFinite(etaSec) && etaSec >= 0;
+      etaText = etaValid
+        ? ("ETA " + fmtEta(etaSec) + " (elapsed " + fmtEta(sync.elapsedTime) + ")")
+        : ("Elapsed " + fmtEta(sync.elapsedTime));
+    } else if (sync.summaryReady) {
+      etaText = sync.lastCompleted ? "Last run complete" : "Last run paused";
+    }
+    $("statEta").textContent = etaText;
     setText("statUploading", String(shownSend), true);
-    $("statConfigured").textContent = uploading + " upload workers and " + compareWorkers + " compare workers run together. One upload worker sends one file and reads the next chunk while that chunk is going out.";
+    $("statConfigured").textContent = "Max " + (cfg.transfers || 16) + " transfers, " + compareWorkers + " checkers";
     setText("statSkipped", String(skipped));
-    $("statSkippedBytes").textContent = fmtBytes(sync.skippedBytes || 0) + " sized from skipped names";
+    $("statSkippedBytes").textContent = fmtBytes(sync.skippedBytes || 0) + " unchanged";
     setText("statChecked", String(examined));
-    $("statCheckedNote").textContent = "Skipped " + skipped + " (rclone checks) plus uploaded " + (sync.transfers || 0) + ". A sent file is not counted as skipped.";
+    $("statCheckedNote").textContent = skipped + " skipped, " + (sync.transfers || 0) + " uploaded";
     setText("statErrors", String(sync.errors || 0));
-    $("statFolder").textContent = sync.running ? (sync.currentLocal || "Comparing") : (sync.lastStatus || "Idle");
+    $("statFolder").textContent = sync.running ? (sync.currentLocal || "Comparing") : (resumable ? "Paused" : "Idle");
 
     var fill = $("mainProgressFill");
     fill.style.transform = "scaleX(" + (pct / 100) + ")";
+    fill.classList.toggle("progress-fill--ok", !sync.running && !resumable && !!sync.lastCompleted);
     $("mainProgressTrack").setAttribute("aria-valuenow", String(Math.round(pct)));
+    if ($("progressPct")) $("progressPct").textContent = Math.round(pct) + "%";
+
     $("progressTitle").textContent = sync.waitingNetwork
       ? "Waiting for network"
       : (sync.running
-        ? ((sync.dryRun ? "Dry run " : (sync.resumedRun ? "Resuming " : "Copying ")) + (sync.currentLocal || "files"))
-        : (resumable ? "Paused mid-copy" : (sync.summaryReady ? "Last copy" : "Ready to sync")));
+        ? ((sync.dryRun ? "Dry run: " : (sync.resumedRun ? "Resuming: " : "Copying: ")) + (sync.currentLocal || "files"))
+        : (resumable ? "Paused mid-copy" : (sync.summaryReady ? "Backup up to date" : "Ready to sync")));
     $("progressMeta").textContent = sync.waitingNetwork
-      ? ("The same folder continues when the connection returns." + (folderLine(sync) ? " " + folderLine(sync) + "." : "") + " Files already sent are not sent again.")
+      ? ("Resumes automatically at " + (sync.currentLocal || "current folder") + " when online.")
       : (sync.running
-        ? ("One-way copy. Same path and same size is skipped." + (folderLine(sync) ? " " + folderLine(sync) + "." : " This copy is still running."))
+        ? ((folderLine(sync) ? folderLine(sync) + ", " : "") + "comparing by " + compareText.toLowerCase() + ".")
         : (resumable
-          ? ("Resume continues at " + (cp.currentLocal || "the unfinished folder") + (Number(cp.folderTotal) > 0 ? (" (folder " + ((cp.folderIndex || 0) + 1) + " of " + cp.folderTotal + ")") : "") + ". Finished folders stay finished.")
-          : "One-way copy. Same path and same size stays on Drive."));
+          ? ("Paused at " + (cp.currentLocal || "unfinished folder") + (Number(cp.folderTotal) > 0 ? (" (" + ((cp.folderIndex || 0) + 1) + " of " + cp.folderTotal + ")") : "") + ". Edited folders re-check automatically.")
+          : ("One-way copy comparing by " + compareText.toLowerCase() + ".")));
     drawSpark(sync.speedHistory || []);
 
     if (resumable || sync.summaryReady) {
@@ -673,48 +887,52 @@
     }
 
     renderDropList(cp.failedFiles || []);
-    var history = s.history || [];
-    $("historyList").innerHTML = history.length
-      ? history.slice(0, 12).map(function (h) {
-          return "<li><strong>" + esc(h.at || "") + "</strong> " + esc(h.kind || "") + (h.resumed ? " · resumed" : "") + " — " + esc(h.text || "") + "</li>";
-        }).join("")
-      : "<li class=\"empty-state\">Finished and paused copies show up here.</li>";
-
     paintActiveTransfers(sync, uploading);
-    if ($("activeCountMeta")) $("activeCountMeta").textContent = shownSend + " sending · " + shownWait + " waiting";
-
-    var names = sync.skippedFiles || [];
-    var shown = names.slice(-300);
-    $("skipCountMeta").textContent = skipped + " skipped, " + fmtBytes(sync.skippedBytes || 0) + " sized";
-    $("skipList").innerHTML = shown.length
-      ? shown.slice().reverse().map(function (n) { return "<li>" + esc(n) + "</li>"; }).join("")
-      : "<li class=\"empty-state\">" + (sync.running ? "No unchanged files logged yet." : "Skipped names from the last copy stay here until the next run.") + "</li>";
-    if (names.length && skipped > names.length) {
-      $("skipList").insertAdjacentHTML("afterbegin", "<li class=\"empty-state\">Showing the latest " + names.length + " names. The skipped count is " + skipped + ".</li>");
-    }
+    renderActivityPanes(s);
 
     var folders = cfg.folders || [];
-    $("folderSummaryMeta").textContent = folders.length + " configured";
+    $("folderSummaryMeta").textContent = folders.length + (folders.length === 1 ? " folder" : " folders");
     var doneKeys = {};
     (cp.done || []).forEach(function (k) { doneKeys[String(k).toLowerCase()] = true; });
-    $("overviewFoldersBody").innerHTML = folders.length
-      ? folders.map(function (f) {
-          var key = String(f.localPath || "").replace(/\\+$/, "") + "|" + String(f.remotePath || "").replace(/^\/+|\/+$/g, "");
-          var isCurrent = (sync.running || resumable) && (sync.currentLocal === f.localPath || cp.currentLocal === f.localPath) && !doneKeys[key.toLowerCase()];
-          var isDone = !!doneKeys[key.toLowerCase()];
-          var badge = !f.enabled
-            ? "<span class=\"chip\">Off</span>"
-            : (sync.running && sync.currentLocal === f.localPath
-              ? "<span class=\"chip chip--accent\">" + (sync.waitingNetwork ? "Waiting" : "Copying") + "</span>"
-              : (isDone ? "<span class=\"chip chip--ok\">Finished</span>" : (isCurrent && resumable ? "<span class=\"chip chip--accent\">Resume here</span>" : "<span class=\"chip\">Ready</span>")));
-          return "<tr><td class=\"mono-path\">" + esc(f.localPath) + "</td><td class=\"mono-path\">" + esc(s.activeRemote + ":" + f.remotePath) + "</td><td>" + badge + "</td></tr>";
-        }).join("")
-      : "<tr><td colspan=\"3\" class=\"empty-state\">No folders yet. Add one in Folders.</td></tr>";
+    var nextOvSig = JSON.stringify({
+      folders: folders,
+      activeRemote: s.activeRemote,
+      running: !!sync.running,
+      waitingNetwork: !!sync.waitingNetwork,
+      currentLocal: sync.currentLocal || "",
+      cpLocal: cp.currentLocal || "",
+      resumable: resumable,
+      done: cp.done || []
+    });
+    if (nextOvSig !== overviewFoldersSig) {
+      overviewFoldersSig = nextOvSig;
+      $("overviewFoldersBody").innerHTML = folders.length
+        ? folders.map(function (f) {
+            var key = String(f.localPath || "").replace(/\\+$/, "") + "|" + String(f.remotePath || "").replace(/^\/+|\/+$/g, "");
+            var isCurrent = (sync.running || resumable) && (sync.currentLocal === f.localPath || cp.currentLocal === f.localPath) && !doneKeys[key.toLowerCase()];
+            var isDone = !!doneKeys[key.toLowerCase()];
+            var badge = !f.enabled
+              ? "<span class=\"chip\">Off</span>"
+              : (sync.running && sync.currentLocal === f.localPath
+                ? "<span class=\"chip chip--accent\">" + (sync.waitingNetwork ? "Waiting" : "Copying") + "</span>"
+                : (isDone ? "<span class=\"chip chip--ok\">Finished</span>" : (isCurrent && resumable ? "<span class=\"chip chip--accent\">Resume here</span>" : "<span class=\"chip\">Ready</span>")));
+            var remoteFull = s.activeRemote + ":" + f.remotePath;
+            var syncDis = (!f.enabled || !!sync.running) ? " disabled" : "";
+            return "<tr><td class=\"mono-path\" title=\"" + esc(f.localPath) + "\">" + esc(f.localPath) + "</td>" +
+              "<td class=\"mono-path\" title=\"" + esc(remoteFull) + "\">" + esc(remoteFull) + "</td>" +
+              "<td>" + badge + "</td>" +
+              "<td><div class=\"cell-actions\">" +
+              "<button type=\"button\" class=\"btn btn--sm\" data-ov-sync=\"" + esc(f.localPath) + "\"" + syncDis + ">Sync</button>" +
+              "<button type=\"button\" class=\"btn btn--sm\" data-ov-open=\"" + esc(f.localPath) + "\">Open</button>" +
+              "</div></td></tr>";
+          }).join("")
+        : "<tr><td colspan=\"4\" class=\"empty-state\">No folders yet. Add one in Folders.</td></tr>";
+    }
 
     var qv = quotaView(s.quota);
-    $("dashQuotaUsed").textContent = qv.total > 0 ? (fmtBytes(qv.totalUsed) + " used") : "Unavailable";
+    $("dashQuotaUsed").textContent = qv.total > 0 ? (fmtBytes(qv.totalUsed) + " of " + fmtBytes(qv.total)) : "Unavailable";
     $("dashQuotaDetail").textContent = qv.total > 0
-      ? ("Free " + fmtBytes(qv.free) + ". Trash " + fmtBytes(qv.trash) + ". Other " + fmtBytes(qv.other) + ".")
+      ? ("Free " + fmtBytes(qv.free) + ", Trash " + fmtBytes(qv.trash) + ", Other " + fmtBytes(qv.other))
       : "Connect an account to read quota.";
     $("dashQuotaFill").style.transform = "scaleX(" + (qv.pct / 100) + ")";
 
@@ -774,68 +992,91 @@
 
     var remotes = s.remotes || [];
     $("remoteCountMeta").textContent = remotes.length + (remotes.length === 1 ? " remote" : " remotes");
-    $("accountsTableBody").innerHTML = remotes.length
-      ? remotes.map(function (rm) {
-          var active = rm.name === s.activeRemote;
-          var authBadge = rm.hasToken
-            ? (active ? "<span class=\"chip chip--cool\">Active</span>" : "<span class=\"chip chip--ok\">Authorized</span>")
-            : "<span class=\"chip chip--bad\">Sign-in required</span>";
-          return "<tr>" +
-            "<td class=\"measured\">" + esc(rm.name) + "</td>" +
-            "<td>" + (rm.hasCustomClient ? "<span class=\"chip chip--ok\">Custom client</span>" : "<span class=\"chip chip--accent\">Shared client</span>") + "</td>" +
-            "<td>" + authBadge + "</td>" +
-            "<td><div class=\"cell-actions\">" +
-            (active ? "" : "<button type=\"button\" class=\"btn btn--sm\" data-act-select=\"" + esc(rm.name) + "\">Set active</button>") +
-            "<button type=\"button\" class=\"btn btn--sm\" data-act-reauth=\"" + esc(rm.name) + "\">Re-auth</button>" +
-            "<button type=\"button\" class=\"btn btn--sm btn--danger\" data-act-del=\"" + esc(rm.name) + "\">Disconnect</button>" +
-            "</div></td></tr>";
-        }).join("")
-      : "<tr><td colspan=\"4\" class=\"empty-state\">No Google Drive accounts yet.</td></tr>";
+    var nextAccSig = JSON.stringify({ remotes: remotes, active: s.activeRemote });
+    if (nextAccSig !== accountsSignature) {
+      accountsSignature = nextAccSig;
+      $("accountsTableBody").innerHTML = remotes.length
+        ? remotes.map(function (rm) {
+            var active = rm.name === s.activeRemote;
+            var authBadge = rm.hasToken
+              ? (active ? "<span class=\"chip chip--cool\">Active</span>" : "<span class=\"chip chip--ok\">Authorized</span>")
+              : "<span class=\"chip chip--bad\">Sign-in required</span>";
+            return "<tr>" +
+              "<td class=\"measured\">" + esc(rm.name) + "</td>" +
+              "<td>" + (rm.hasCustomClient ? "<span class=\"chip chip--ok\">Custom client</span>" : "<span class=\"chip chip--accent\">Shared client</span>") + "</td>" +
+              "<td>" + authBadge + "</td>" +
+              "<td><div class=\"cell-actions\">" +
+              (active ? "" : "<button type=\"button\" class=\"btn btn--sm\" data-act-select=\"" + esc(rm.name) + "\">Set active</button>") +
+              "<button type=\"button\" class=\"btn btn--sm\" data-act-reauth=\"" + esc(rm.name) + "\">Re-auth</button>" +
+              "<button type=\"button\" class=\"btn btn--sm btn--danger\" data-act-del=\"" + esc(rm.name) + "\">Disconnect</button>" +
+              "</div></td></tr>";
+          }).join("")
+        : "<tr><td colspan=\"4\" class=\"empty-state\">No Google Drive accounts yet.</td></tr>";
 
-    document.querySelectorAll("[data-act-select]").forEach(function (b) {
-      b.addEventListener("click", function () {
-        api("POST", "/api/account/select", { name: b.getAttribute("data-act-select") }).then(pollState);
+      document.querySelectorAll("[data-act-select]").forEach(function (b) {
+        b.addEventListener("click", function () {
+          api("POST", "/api/account/select", { name: b.getAttribute("data-act-select") }).then(pollState);
+        });
       });
-    });
-    document.querySelectorAll("[data-act-reauth]").forEach(function (b) {
-      b.addEventListener("click", function () {
-        flashButton(b, "Opening...");
-        api("POST", "/api/account/connect", { name: b.getAttribute("data-act-reauth") }).then(pollState);
+      document.querySelectorAll("[data-act-reauth]").forEach(function (b) {
+        b.addEventListener("click", function () {
+          flashButton(b, "Opening…");
+          api("POST", "/api/account/connect", { name: b.getAttribute("data-act-reauth") }).then(pollState);
+        });
       });
-    });
-    document.querySelectorAll("[data-act-del]").forEach(function (b) {
-      b.addEventListener("click", function () {
-        var name = b.getAttribute("data-act-del");
-        if (!window.confirm("Disconnect " + name + "? This removes that remote from rclone.")) return;
-        api("POST", "/api/account/disconnect", { name: name }).then(pollState);
+      document.querySelectorAll("[data-act-del]").forEach(function (b) {
+        b.addEventListener("click", function () {
+          var name = b.getAttribute("data-act-del");
+          if (!window.confirm("Disconnect " + name + "? This removes that remote from rclone.")) return;
+          api("POST", "/api/account/disconnect", { name: name }).then(pollState);
+        });
       });
-    });
+    }
 
     var nextFoldersSig = JSON.stringify(folders);
     if (nextFoldersSig !== foldersSignature) {
       renderLibraryQuickFolders(folders);
     }
     renderLibraryState(s);
-    if (nextFoldersSig !== foldersSignature && document.activeElement.tagName !== "INPUT") {
+    var activeTag = document.activeElement ? document.activeElement.tagName : "";
+    if (nextFoldersSig !== foldersSignature && activeTag !== "INPUT") {
       foldersSignature = nextFoldersSig;
       renderFoldersEdit(folders);
     }
     if (!dirty.excludes && document.activeElement !== $("txtExcludes")) {
       $("txtExcludes").value = s.excludes || "";
+      syncExcludeChips();
     }
     if (s.preview && $("previewNote")) {
       var pv = s.preview;
-      if (pv.running) $("previewNote").textContent = "Counting files in " + (pv.path || "the folders") + "…";
-      else if (pv.error) $("previewNote").textContent = pv.error;
-      else if (pv.files) {
+      var bd = $("previewBreakdown");
+      if (pv.running) {
+        $("previewNote").textContent = "Counting files in " + (pv.path || "the folders") + "…";
+        if (bd) bd.hidden = true;
+      } else if (pv.error) {
+        $("previewNote").textContent = pv.error;
+        if (bd) bd.hidden = true;
+      } else if (pv.files) {
         var bits = [pv.files + " files", fmtBytes(pv.bytes || 0)];
         if (pv.capped) bits.push("scan stopped at 250,000 files");
         if (pv.largest && pv.largest.length) bits.push("Largest: " + pv.largest.slice(0, 3).join("; "));
         if (pv.busiest && pv.busiest.length) bits.push("Most files: " + pv.busiest.slice(0, 3).join("; "));
         $("previewNote").textContent = bits.join(". ") + ".";
+        if (bd) {
+          var pf = pv.perFolder || [];
+          bd.hidden = !pf.length;
+          bd.innerHTML = pf.length ? pf.map(function (line) { return "<li>" + esc(line) + "</li>"; }).join("") : "";
+        }
       }
     }
-    if (!dirty.settings && ["numTransfers", "numCheckers", "selChunkSize", "numPacer", "numTps", "numMinAge", "numBwlimit", "numQuietStart", "numQuietEnd", "selOrder", "selCompare", "chkHourly", "chkAutostart", "chkResume", "chkQuiet", "chkMetered", "chkVerbose", "chkWatch", "chkPipeline"].indexOf(document.activeElement && document.activeElement.id) === -1) {
+    var activeId = document.activeElement ? document.activeElement.id : "";
+    var settingIds = [
+      "numTransfers", "numCheckers", "selChunkSize", "numPacer", "numTps", "numMinAge",
+      "numBwlimit", "numQuietStart", "numQuietEnd", "numQuietCap", "selOrder", "selCompare",
+      "chkHourly", "chkAutostart", "chkResume", "chkQuiet", "chkMetered", "chkVerbose",
+      "chkWatch", "chkPipeline", "chkNotify"
+    ];
+    if (!dirty.settings && settingIds.indexOf(activeId) === -1) {
       $("numTransfers").value = cfg.transfers || 16;
       $("numCheckers").value = cfg.checkers || 32;
       $("selChunkSize").value = String(effectiveChunk(cfg.transfers || 16, cfg.chunkSizeMb || 128));
@@ -843,22 +1084,26 @@
       $("numTps").value = cfg.tpsLimit || 0;
       $("numMinAge").value = cfg.minAgeMinutes || 0;
       if ($("selOrder")) $("selOrder").value = cfg.orderBy || "size,descending";
-      if ($("selCompare")) $("selCompare").value = cfg.compareMode === "modtime" ? "modtime" : "size";
+      if ($("selCompare")) {
+        $("selCompare").value = compareMode;
+        updateCompareHint();
+      }
       if ($("numBwlimit")) $("numBwlimit").value = cfg.bwlimitMb || 0;
       if ($("numQuietStart")) $("numQuietStart").value = cfg.quietStartHour == null ? 22 : cfg.quietStartHour;
       if ($("numQuietEnd")) $("numQuietEnd").value = cfg.quietEndHour == null ? 7 : cfg.quietEndHour;
       if ($("numQuietCap")) $("numQuietCap").value = cfg.quietBwlimitMb == null ? 1 : cfg.quietBwlimitMb;
       if ($("chkQuiet")) $("chkQuiet").checked = !!cfg.quietHours;
       if ($("chkMetered")) $("chkMetered").checked = !!cfg.pauseOnMetered;
-      if ($("chkVerbose")) $("chkVerbose").checked = !!cfg.verboseSkips;
+      if ($("chkVerbose")) $("chkVerbose").checked = true;
       if ($("chkWatch")) $("chkWatch").checked = !!cfg.watchFolders;
       if ($("chkPipeline")) $("chkPipeline").checked = !!cfg.pipelineFolders;
       $("chkHourly").checked = !!s.scheduleEnabled;
       $("chkAutostart").checked = !!s.autostartEnabled;
       $("chkResume").checked = cfg.resumeOnLaunch !== false;
+      if ($("chkNotify")) $("chkNotify").checked = cfg.notifyOnComplete !== false;
       updateChunkExplain();
     }
-    if (!dirty.auth && ["inpRemoteName", "inpClientId", "inpClientSecret", "inpRootFolderId"].indexOf(document.activeElement && document.activeElement.id) === -1) {
+    if (!dirty.auth && ["inpRemoteName", "inpClientId", "inpClientSecret", "inpRootFolderId"].indexOf(activeId) === -1) {
       if (s.activeRemote) $("inpRemoteName").value = s.activeRemote;
       $("inpClientId").value = cfg.clientId || "";
       $("inpRootFolderId").value = cfg.rootFolderId || "";
@@ -867,7 +1112,18 @@
     if (s.review && (s.review.running || s.review.scanned || s.review.error)) reviewBlocked = "";
     renderReviewChrome(s.review || {});
     maybeLoadReview(s.review || {});
-    var revSig = s.review ? [(s.review.running ? 1 : 0), s.review.status || "", s.review.count || 0, s.review.error || "", reviewItems.length, reviewBlocked].join("|") : "";
+    var revSig = s.review ? [
+      (s.review.running ? 1 : 0),
+      (s.review.deleting ? 1 : 0),
+      (s.review.restoring ? 1 : 0),
+      s.review.status || "",
+      s.review.restoreStatus || "",
+      s.review.deleteStatus || "",
+      s.review.count || 0,
+      s.review.error || "",
+      reviewItems.length,
+      reviewBlocked
+    ].join("|") : "";
     if (revSig !== reviewPaintSig) {
       reviewPaintSig = revSig;
       if ($("reviewBody")) renderReviewList();
@@ -886,12 +1142,18 @@
     }
     var memory = transfers * chunk;
     var note = transfers + " files use " + chunk + " MB chunks, about " + memory + " MB of chunk memory.";
-    if (transfers > 16) note += " The read-ahead buffer is 8 MB each so the total stays inside 2 GB.";
+    if (transfers > 16) note += " The read-ahead buffer is 8 MB each so total stays inside 2 GB.";
     else note += " The read-ahead buffer is 16 MB each.";
-    note += " Tiny new files are still limited by Drive's commit rate, about 6 to 8 a second.";
     if (requestedChunk !== chunk) note += " " + requestedChunk + " MB with " + transfers + " files would pass 2 GB, so the chunk is lowered.";
-    note += " A copy already running keeps its current workers until it is started again.";
     $("chunkExplain").textContent = note;
+  }
+
+  function syncExcludeChips() {
+    var lines = ($("txtExcludes").value || "").split(/\r?\n/).map(function (l) { return l.trim().toLowerCase(); }).filter(Boolean);
+    document.querySelectorAll("[data-exclude]").forEach(function (btn) {
+      var rule = (btn.getAttribute("data-exclude") || "").toLowerCase();
+      btn.setAttribute("aria-pressed", lines.indexOf(rule) >= 0 ? "true" : "false");
+    });
   }
 
   function renderFoldersEdit(folders) {
@@ -901,16 +1163,16 @@
             "<td><input type=\"checkbox\" data-ftoggle=\"" + i + "\" " + (f.enabled ? "checked" : "") + " aria-label=\"Enable folder\"></td>" +
             "<td class=\"mono-path\">" + esc(f.localPath) + "</td>" +
             "<td><input class=\"input\" data-fremote=\"" + i + "\" value=\"" + esc(f.remotePath) + "\"></td>" +
-            "<td><div class=\"row-actions\">" +
-            "<label class=\"checkbox-row\"><input type=\"checkbox\" data-fzip=\"" + i + "\" " + (f.archiveUpload ? "checked" : "") + "><span>Zip as one file</span></label>" +
+            "<td><label class=\"checkbox-row\"><input type=\"checkbox\" data-fzip=\"" + i + "\" " + (f.archiveUpload ? "checked" : "") + " aria-label=\"Zip folder as one file\"><span>Zip</span></label></td>" +
+            "<td><div class=\"cell-actions\">" +
             "<button type=\"button\" class=\"btn btn--sm\" data-fup=\"" + i + "\">Up</button>" +
             "<button type=\"button\" class=\"btn btn--sm\" data-fdown=\"" + i + "\">Down</button>" +
             "<button type=\"button\" class=\"btn btn--sm\" data-fopen=\"" + i + "\">Open</button>" +
-            "<button type=\"button\" class=\"btn btn--sm\" data-fsync=\"" + i + "\">Sync this folder</button>" +
+            "<button type=\"button\" class=\"btn btn--sm\" data-fsync=\"" + i + "\">Sync</button>" +
             "<button type=\"button\" class=\"btn btn--sm btn--danger\" data-fdel=\"" + i + "\">Remove</button>" +
             "</div></td></tr>";
         }).join("")
-      : "<tr><td colspan=\"4\" class=\"empty-state\">No folders yet. Add a folder to copy.</td></tr>";
+      : "<tr><td colspan=\"5\" class=\"empty-state\">No folders yet. Add a folder to copy.</td></tr>";
 
     document.querySelectorAll("[data-fzip]").forEach(function (chk) {
       chk.addEventListener("change", function () {
@@ -1014,9 +1276,12 @@
 
   function renderReviewChrome(rev) {
     rev = rev || {};
+    var busy = !!rev.running || !!rev.deleting || !!rev.restoring;
     var status = "No review yet.";
-    if (rev.deleting) status = rev.deleteStatus || "Moving selected items to Drive trash.";
+    if (rev.restoring) status = rev.restoreStatus || "Restoring selected items to this PC…";
+    else if (rev.deleting) status = rev.deleteStatus || "Moving selected items to Drive trash.";
     else if (rev.running) status = rev.status || "Listing Drive.";
+    else if (lastReviewAction === "restore" && rev.restoreStatus) status = rev.restoreStatus;
     else if (rev.error) status = rev.error;
     else if (rev.scanned) status = rev.status || "Review ready.";
     else if (reviewBlocked) status = reviewBlocked;
@@ -1024,8 +1289,9 @@
     $("reviewStatus").textContent = status;
     $("reviewWarning").hidden = !rev.warning;
     $("reviewWarning").textContent = rev.warning || "";
-    $("btnReviewScan").disabled = !!rev.running || !!rev.deleting;
-    $("btnTrashSelected").disabled = !!rev.running || !!rev.deleting || selectedCount() === 0;
+    $("btnReviewScan").disabled = busy;
+    $("btnTrashSelected").disabled = busy || selectedCount() === 0;
+    if ($("btnRestoreSelected")) $("btnRestoreSelected").disabled = busy || selectedCount() === 0;
     $("btnKeepDrive").disabled = selectedCount() === 0;
   }
 
@@ -1068,7 +1334,7 @@
     var note = rows.length + " shown";
     if (reviewQuery) note += " of " + total;
     if (rev.truncated) note += ". List is capped.";
-    note += ". " + selectedCount() + " selected.";
+    note += ", " + selectedCount() + " selected";
     $("reviewCounts").textContent = note;
     renderReviewChrome(rev);
   }
@@ -1166,11 +1432,36 @@
     confirmResolver = null;
   });
 
+  if ($("btnRestoreSelected")) {
+    $("btnRestoreSelected").addEventListener("click", function () {
+      var paths = Object.keys(selected).filter(function (k) { return selected[k] && !dismissed[k]; });
+      if (!paths.length) return;
+      lastReviewAction = "restore";
+      flashButton($("btnRestoreSelected"), "Restoring…");
+      api("POST", "/api/review/restore", { paths: paths }).then(function (res) {
+        if (res && res._status === 404) {
+          reviewBlocked = OLD_BUILD;
+          $("reviewStatus").textContent = OLD_BUILD;
+          return;
+        }
+        if (res && (res.ok === false || res.error)) {
+          $("reviewStatus").textContent = res.error || "Restore could not start.";
+          return;
+        }
+        notify("Restore started", "Downloading " + paths.length + " item(s) to this PC without overwriting existing files.");
+        $("reviewStatus").textContent = "Restoring " + paths.length + " item(s) to this PC…";
+        selected = {};
+        pollState();
+      });
+    });
+  }
+
   $("btnTrashSelected").addEventListener("click", function () {
     var paths = Object.keys(selected).filter(function (k) { return selected[k] && !dismissed[k]; });
     if (!paths.length) return;
     askTrash(paths.length).then(function (ok) {
       if (!ok) return;
+      lastReviewAction = "delete";
       api("POST", "/api/review/delete", { paths: paths, confirmCount: paths.length }).then(function (res) {
         if (res && res._status === 404) {
           reviewBlocked = OLD_BUILD;
@@ -1189,6 +1480,7 @@
   });
 
   $("btnReviewScan").addEventListener("click", function () {
+    lastReviewAction = "scan";
     reviewItems = [];
     selected = {};
     dismissed = {};
@@ -1224,22 +1516,25 @@
   function renderLogs() {
     var q = logSearch.toLowerCase();
     var filtered = logRows.filter(function (row) {
+      if (row.id <= clearedBeforeLogId) return false;
       if (logFilter === "upload" && row.level !== "upload") return false;
+      if (logFilter === "skip" && row.level !== "skip") return false;
       if (logFilter === "error" && row.level !== "error") return false;
       if (logFilter === "notice" && row.level !== "notice") return false;
       var shownText = plainLog(row.text);
       if (q && shownText.toLowerCase().indexOf(q) === -1 && row.text.toLowerCase().indexOf(q) === -1) return false;
       return true;
     });
+    lastVisibleLogs = filtered.slice(-300);
     var el = $("logStream");
     if (!filtered.length) {
-      el.innerHTML = "<div class=\"empty-state\">No matching log lines yet. Skip lines stay on the dashboard, not in this list.</div>";
+      el.innerHTML = "<div class=\"empty-state\">No matching log lines yet.</div>";
       return;
     }
     var nearBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) < 60;
-    el.innerHTML = filtered.slice(-300).map(function (r) {
-      var cls = r.level === "error" ? "log-row log-row--error" : (r.level === "upload" ? "log-row log-row--ok" : "log-row");
-      var chip = r.level === "error" ? "Error" : (r.level === "upload" ? "Copied" : (r.level === "notice" ? "Notice" : "Info"));
+    el.innerHTML = lastVisibleLogs.map(function (r) {
+      var cls = r.level === "error" ? "log-row log-row--error" : (r.level === "upload" ? "log-row log-row--ok" : (r.level === "skip" ? "log-row log-row--skip" : "log-row"));
+      var chip = r.level === "error" ? "Error" : (r.level === "upload" ? "Uploaded" : (r.level === "skip" ? "On Drive" : (r.level === "notice" ? "Notice" : "Info")));
       return "<div class=\"" + cls + "\"><span>" + esc(r.time) + "</span><span>" + chip + "</span><span>" + esc(plainLog(r.text)) + "</span></div>";
     }).join("");
     if (nearBottom) el.scrollTop = el.scrollHeight;
@@ -1259,11 +1554,42 @@
     logSearch = $("inpLogSearch").value || "";
     renderLogs();
   });
+  if ($("btnClearLogView")) {
+    $("btnClearLogView").addEventListener("click", function () {
+      clearedBeforeLogId = lastLogId;
+      renderLogs();
+      flashButton($("btnClearLogView"), "Cleared");
+    });
+  }
+  if ($("btnCopyLogs")) {
+    $("btnCopyLogs").addEventListener("click", function () {
+      var lines = lastVisibleLogs.map(function (r) {
+        return r.time + "  [" + r.level + "]  " + plainLog(r.text);
+      }).join("\n");
+      if (!lines) {
+        notify("Nothing to copy", "No visible log rows match the active filter.", "");
+        return;
+      }
+      function done() { flashButton($("btnCopyLogs"), "Copied"); }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(lines).then(done).catch(function () {});
+      } else {
+        var ta = document.createElement("textarea");
+        ta.value = lines;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand("copy"); done(); } catch (e) {}
+        document.body.removeChild(ta);
+      }
+    });
+  }
 
   $("btnGoAccounts").addEventListener("click", function () { switchTab("accounts"); });
   $("btnStart").addEventListener("click", function () { api("POST", "/api/sync/start", { dryRun: false, fresh: false }).then(pollState); });
   $("btnFresh").addEventListener("click", function () {
-    if (!window.confirm("Start over from the first folder? Files already on Drive are still skipped by size. The saved resume point is cleared.")) return;
+    if (!window.confirm("Start over from the first folder? Files matching the active compare mode are still skipped. The saved resume point is cleared.")) return;
     api("POST", "/api/sync/start", { dryRun: false, fresh: true }).then(pollState);
   });
   $("btnRetryFailed").addEventListener("click", function () { api("POST", "/api/sync/retry-failed", {}).then(pollState); });
@@ -1362,7 +1688,7 @@
 
   function clientSwitchBlocked() {
     if (latestState && latestState.sync && latestState.sync.running) {
-      $("clientSwitchStatus").textContent = "Pause this copy before switching clients. Then press Resume. Finished folders stay finished, and a file already on Drive at the same size is not uploaded again.";
+      $("clientSwitchStatus").textContent = "Pause this copy before switching clients. Then press Resume. Finished folders stay finished.";
       return true;
     }
     return false;
@@ -1394,7 +1720,7 @@
       if (!res || res.ok === false || res._status === 404) {
         $("clientSwitchStatus").textContent = (res && res.error && res.error !== "Not found")
           ? res.error
-          : "This running program cannot switch clients. Pause, quit DriveSync from the tray, open it again, switch, then press Resume. Files already on Drive stay skipped.";
+          : "This running program cannot switch clients. Pause, quit DriveSync from the tray, open it again, switch, then press Resume.";
         return;
       }
       $("clientSwitchStatus").textContent = "Check the browser to authorize the custom client. Resume continues at the unfinished folder.";
@@ -1413,7 +1739,7 @@
       if (!res || res.ok === false || res._status === 404) {
         $("clientSwitchStatus").textContent = (res && res.error && res.error !== "Not found")
           ? res.error
-          : "This running program cannot switch clients. Pause, quit DriveSync from the tray, open it again, switch, then press Resume. Files already on Drive stay skipped.";
+          : "This running program cannot switch clients. Pause, quit DriveSync from the tray, open it again, switch, then press Resume.";
         return;
       }
       $("clientSwitchStatus").textContent = "Check the browser to authorize the shared client. Resume continues at the unfinished folder.";
@@ -1434,8 +1760,20 @@
     api("POST", "/api/account/cancel-auth", {}).then(pollState);
   });
 
-  $("txtExcludes").addEventListener("input", function () { dirty.excludes = true; });
-  ["numTransfers", "numCheckers", "selChunkSize", "numPacer", "numTps", "numMinAge", "numBwlimit", "numQuietStart", "numQuietEnd", "numQuietCap", "selOrder", "selCompare", "chkHourly", "chkAutostart", "chkResume", "chkQuiet", "chkMetered", "chkVerbose", "chkWatch", "chkPipeline"].forEach(function (id) {
+  $("txtExcludes").addEventListener("input", function () {
+    dirty.excludes = true;
+    syncExcludeChips();
+  });
+
+  if ($("selCompare")) {
+    $("selCompare").addEventListener("change", function () {
+      dirty.settings = true;
+      updateCompareHint();
+    });
+  }
+
+  ["numTransfers", "numCheckers", "selChunkSize", "numPacer", "numTps", "numMinAge", "numBwlimit", "numQuietStart", "numQuietEnd", "numQuietCap", "selOrder", "chkHourly", "chkAutostart", "chkResume", "chkQuiet", "chkMetered", "chkVerbose", "chkWatch", "chkPipeline", "chkNotify"].forEach(function (id) {
+    if (!$(id)) return;
     $(id).addEventListener("input", function () { dirty.settings = true; updateChunkExplain(); });
     $(id).addEventListener("change", function () { dirty.settings = true; updateChunkExplain(); });
   });
@@ -1475,9 +1813,15 @@
     btn.addEventListener("click", function () {
       var rule = btn.getAttribute("data-exclude");
       var lines = ($("txtExcludes").value || "").split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean);
-      if (lines.indexOf(rule) < 0) lines.push(rule);
+      var idx = -1;
+      for (var i = 0; i < lines.length; i++) {
+        if (lines[i].toLowerCase() === rule.toLowerCase()) { idx = i; break; }
+      }
+      if (idx >= 0) lines.splice(idx, 1);
+      else lines.push(rule);
       $("txtExcludes").value = lines.join("\n");
       dirty.excludes = true;
+      syncExcludeChips();
     });
   });
 
@@ -1580,6 +1924,7 @@
 
   function renderLibraryState(s) {
     var connected = !!(s && s.connected);
+    var cfg = (s && s.config) || {};
     var mount = (s && s.mount) || null;
     var backup = (s && s.backup) || null;
     var now = Date.now();
@@ -1608,10 +1953,15 @@
       if ($("mountLetter")) {
         $("mountLetter").disabled = mRunning;
         if (mRunning) $("mountLetter").value = mLetter;
+        else if (!dirty.mount && document.activeElement !== $("mountLetter") && cfg && cfg.mountLetter) $("mountLetter").value = cfg.mountLetter;
       }
       if ($("mountRemote")) {
         $("mountRemote").disabled = mRunning;
         if (mRunning) $("mountRemote").value = mount.remotePath || "";
+        else if (!dirty.mount && document.activeElement !== $("mountRemote") && cfg && cfg.mountRemote !== undefined) $("mountRemote").value = cfg.mountRemote || "";
+      }
+      if ($("chkMountAuto") && document.activeElement !== $("chkMountAuto")) {
+        $("chkMountAuto").checked = !!(s && s.config && s.config.mountOnLaunch);
       }
 
       if (libraryLocalOverride.mountAt && (now - libraryLocalOverride.mountAt) < 4000) {
@@ -1647,10 +1997,10 @@
       var sent = Number(backup.bytes) || 0;
       var pct = total > 0 ? Math.min(100, Math.round((sent / total) * 100)) : 0;
       if ($("bakProgressTrack")) $("bakProgressTrack").hidden = !bRunning && total <= 0;
-      if ($("bakProgressFill")) $("bakProgressFill").style.width = pct + "%";
+      if ($("bakProgressFill")) $("bakProgressFill").style.transform = "scaleX(" + (pct / 100) + ")";
       if ($("bakProgressText")) {
         $("bakProgressText").textContent = bRunning || total > 0
-          ? (fmtBytes(sent) + " of " + fmtBytes(total) + (pct ? " · " + pct + "%" : "") + (backup.speed ? " · " + fmtBytes(backup.speed) + "/s" : ""))
+          ? (fmtBytes(sent) + " of " + fmtBytes(total) + (pct ? ", " + pct + "%" : "") + (backup.speed ? ", " + fmtBytes(backup.speed) + "/s" : ""))
           : "";
       }
 
@@ -1671,14 +2021,28 @@
     if ($("driveListChip")) $("driveListChip").textContent = browser.path ? browser.path : "My Drive";
     if ($("driveListNote")) $("driveListNote").textContent = browser.busy ? "Loading this folder." : (browser.error || "");
     var items = browser.items || [];
-    if (!items.length) {
-      box.innerHTML = browser.busy ? "" : "<p class=\"empty-state\">Open Refresh to list this Drive folder.</p>";
+    var q = driveQuery.toLowerCase();
+    var visible = q
+      ? items.filter(function (it) {
+          var txt = ((it.name || "") + " " + (it.path || "")).toLowerCase();
+          return txt.indexOf(q) >= 0;
+        })
+      : items;
+    if (!visible.length) {
+      box.innerHTML = browser.busy ? "" : ("<p class=\"empty-state\">" + (q ? "No matching folders or files in this Drive folder." : "Click Refresh to list this Drive folder.") + "</p>");
       return;
     }
-    box.innerHTML = items.map(function (it) {
+    box.innerHTML = visible.map(function (it) {
       var path = it.path || it.name || "";
-      return "<button type=\"button\" class=\"drive-row\" data-drive-path=\"" + esc(path) + "\" data-drive-dir=\"" + (it.isDir ? "1" : "0") + "\"><span>" + (it.isDir ? "Folder" : "File") + "</span><span>" + esc(it.name || path) + "</span><span>" + (it.isDir ? "" : fmtBytes(it.size || 0)) + "</span></button>";
+      return "<button type=\"button\" class=\"drive-row\" data-drive-path=\"" + esc(path) + "\" data-drive-dir=\"" + (it.isDir ? "1" : "0") + "\"><span>" + (it.isDir ? "Folder" : "File") + "</span><span>" + highlight(it.name || path, driveQuery) + "</span><span>" + (it.isDir ? "" : fmtBytes(it.size || 0)) + "</span></button>";
     }).join("");
+  }
+
+  if ($("inpDriveSearch")) {
+    $("inpDriveSearch").addEventListener("input", function () {
+      driveQuery = ($("inpDriveSearch").value || "").trim();
+      if (latestState) renderDriveBrowser(latestState);
+    });
   }
 
   function loadDrive(path) {
@@ -1793,6 +2157,7 @@
         return;
       }
       var okMsg = (res && res.status) || (enabled ? ("Drive letter " + letter + ": is active.") : ("Drive letter " + letter + ": is off."));
+      dirty.mount = false;
       libraryLocalOverride.mountNote = okMsg;
       libraryLocalOverride.mountBad = false;
       libraryLocalOverride.mountAt = Date.now();
@@ -1813,11 +2178,36 @@
   if ($("btnMountOpen")) $("btnMountOpen").addEventListener("click", function () {
     api("POST", "/api/drive/open", {}).catch(function () {});
   });
+  if ($("mountLetter")) {
+    $("mountLetter").addEventListener("input", function () {
+      dirty.mount = true;
+      $("mountLetter").value = ($("mountLetter").value || "").toUpperCase();
+    });
+  }
+  if ($("mountRemote")) {
+    $("mountRemote").addEventListener("input", function () { dirty.mount = true; });
+  }
+  if ($("chkMountAuto")) {
+    $("chkMountAuto").addEventListener("change", function () {
+      var letter = ($("mountLetter") ? $("mountLetter").value : "G").trim().toUpperCase();
+      var remotePath = ($("mountRemote") ? $("mountRemote").value : "").trim();
+      api("POST", "/api/drive/mount-prefs", {
+        mountOnLaunch: !!$("chkMountAuto").checked,
+        letter: letter,
+        remotePath: remotePath
+      }).then(function () {
+        dirty.mount = false;
+        notify("Auto-mount updated", $("chkMountAuto").checked ? ("Drive letter " + (letter || "G") + ": will mount on launch.") : "Auto-mount on launch disabled.");
+        pollState();
+      });
+    });
+  }
 
   $("btnSaveSettings").addEventListener("click", function () {
     var transfers = Number($("numTransfers").value) || 16;
     var chunk = effectiveChunk(transfers, Number($("selChunkSize").value) || 128);
     $("selChunkSize").value = String(chunk);
+    var compareVal = $("selCompare") ? $("selCompare").value : "modtime";
     api("POST", "/api/settings/save", {
       mode: "copy",
       transfers: transfers,
@@ -1830,16 +2220,17 @@
       resumeOnLaunch: $("chkResume").checked,
       minAgeMinutes: Number($("numMinAge").value) || 0,
       orderBy: $("selOrder") ? $("selOrder").value : "size,descending",
-      compareMode: $("selCompare") ? $("selCompare").value : "size",
+      compareMode: compareVal,
       bwlimitMb: $("numBwlimit") ? Number($("numBwlimit").value) || 0 : 0,
       quietHours: $("chkQuiet") ? $("chkQuiet").checked : false,
       quietStartHour: $("numQuietStart") ? Number($("numQuietStart").value) || 0 : 22,
       quietEndHour: $("numQuietEnd") ? Number($("numQuietEnd").value) || 0 : 7,
       quietBwlimitMb: $("numQuietCap") ? Number($("numQuietCap").value) || 0 : 1,
       pauseOnMetered: $("chkMetered") ? $("chkMetered").checked : false,
-      verboseSkips: $("chkVerbose") ? $("chkVerbose").checked : false,
+      verboseSkips: true,
       watchFolders: $("chkWatch") ? $("chkWatch").checked : false,
-      pipelineFolders: $("chkPipeline") ? $("chkPipeline").checked : false
+      pipelineFolders: $("chkPipeline") ? $("chkPipeline").checked : false,
+      notifyOnComplete: $("chkNotify") ? $("chkNotify").checked : true
     }).then(function () {
       dirty.settings = false;
       flashButton($("btnSaveSettings"), "Saved");
@@ -1866,6 +2257,8 @@
   }
 
   if (location.hash) switchTab(location.hash.replace("#", ""));
+  switchActivityTab("history");
+  updateCompareHint();
   updateChunkExplain();
   pollState();
   pollLogs();
