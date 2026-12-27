@@ -14,3 +14,4 @@
 **/*.egg-info/**
 Thumbs.db
 desktop.ini
+/Video-Automation/storage/**

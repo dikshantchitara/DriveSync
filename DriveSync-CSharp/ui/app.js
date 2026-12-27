@@ -1,4 +1,4 @@
-(function () {
+﻿(function () {
   var currentTab = "dashboard";
   var activityTab = "history";
   var activityQuery = "";

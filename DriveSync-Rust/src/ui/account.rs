@@ -1,0 +1,253 @@
+use super::{pick, DriveSyncApp};
+use crate::config::{format_bytes_short, sanitize_remote_name};
+use crate::rclone::{
+    disconnect_remote, kill_active_auth_proc, refresh_accounts_and_quota, run_rclone_auth_flow,
+    select_remote,
+};
+use crate::state::ToastKind;
+use crate::theme::{self, 
+    body, button, display, field, heading, icon, line, note, notice, pair, panel, progress_bar,
+    semibold, state_word, Btn, Palette, Tone,
+};
+use crate::win::open_shell;
+use eframe::egui;
+use egui::{Align, Layout, RichText, TextEdit};
+use std::thread;
+
+impl DriveSyncApp {
+    fn start_custom_oauth_auth(&mut self) {
+        let sync_running = self.state.lock().unwrap().sync.running;
+        if sync_running {
+            self.client_switch_status = "Pause the copy first, then sign in.".into();
+            return;
+        }
+        let name = sanitize_remote_name(&self.draft_remote);
+        let root_id = self.draft_root_id.trim().to_string();
+        let draft_cid = self.draft_client_id.trim().to_string();
+        let draft_csec = self.draft_client_secret.trim().to_string();
+
+        let (cid, csec) = {
+            let mut s = self.state.lock().unwrap();
+            let final_cid = if !draft_cid.is_empty() {
+                draft_cid
+            } else {
+                s.config.client_id.trim().to_string()
+            };
+            let final_csec = if !draft_csec.is_empty() {
+                draft_csec
+            } else {
+                s.config.client_secret.trim().to_string()
+            };
+            if final_cid.is_empty() || final_csec.is_empty() {
+                let msg = "Add your Google client below first: import its JSON file, or type the client id and secret.";
+                s.auth_error = msg.into();
+                
+                self.client_switch_status = msg.into();
+                return;
+            }
+            s.config.remote = name.clone();
+            s.config.root_folder_id = root_id.clone();
+            s.config.client_id = final_cid.clone();
+            s.config.client_secret = final_csec.clone();
+            s.config.use_custom_client = true;
+            s.auth_error.clear();
+            s.save_config();
+            (final_cid, final_csec)
+        };
+
+        self.draft_client_id = cid.clone();
+        self.draft_client_secret.clear();
+        self.auth_dirty = false;
+        self.client_switch_status = format!("Finish signing in to '{name}' in your browser.");
+        let st = self.state.clone();
+        thread::spawn(move || run_rclone_auth_flow(st, name, true, cid, csec, root_id));
+    }
+
+    pub(super) fn draw_account(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let (url, error) = {
+            let s = self.state.lock().unwrap();
+            (s.pending_auth_url.clone(), s.auth_error.clone())
+        };
+        if !url.is_empty() {
+            notice(ui, p, Tone::Moving, "Finish signing in to Google in your browser", "", |ui| {
+                if button(ui, p, Btn::Plain, "", "Cancel").clicked() {
+                    kill_active_auth_proc(&self.state);
+                    let mut s = self.state.lock().unwrap();
+                    s.pending_auth_url.clear();
+                    s.auth_error = "Sign-in was cancelled.".into();
+                }
+                if button(ui, p, Btn::Plain, icon::COPY, "Copy link").clicked() {
+                    ui.ctx().copy_text(url.clone());
+                }
+                if button(ui, p, Btn::Plain, icon::LINK, "Open sign-in page").clicked() {
+                    open_shell(&url);
+                }
+            });
+            ui.add_space(8.0);
+        } else if !error.is_empty() {
+            notice(ui, p, Tone::Bad, "Google sign-in needs attention", &error, |_| {});
+            ui.add_space(8.0);
+        }
+        pair(ui, p, self, "account", |a, ui| a.draw_current(ui, p), |a, ui| a.draw_storage(ui, p));
+        ui.add_space(8.0);
+        panel(ui, p, |ui| self.draw_remotes(ui, p));
+        ui.add_space(8.0);
+        panel(ui, p, |ui| self.draw_client(ui, p));
+    }
+
+    fn draw_current(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let (connected, active, own_client) = {
+            let s = self.state.lock().unwrap();
+            let r = s.remotes.iter().find(|r| r.name.eq_ignore_ascii_case(&s.config.remote));
+            (s.is_connected(), s.config.remote.clone(), r.map(|r| r.has_custom_client).unwrap_or(false))
+        };
+        heading(ui, p, "Copying to");
+        line(ui, if connected { &active } else { "No account yet" }, display(30.0), p.ink);
+        note(
+            ui,
+            p,
+            if !connected {
+                "Sign in once. DriveSync keeps the access on this laptop."
+            } else if own_client {
+                "Signed in with your own Google client."
+            } else {
+                "Signed in with rclone's shared client, which Google slows down. Your own client below is faster."
+            },
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if button(ui, p, Btn::Plain, icon::PERSON, if connected { "Sign in again" } else { "Sign in" }).clicked() {
+                self.start_custom_oauth_auth();
+            }
+            if button(ui, p, Btn::Plain, icon::CLOUD, "Open Drive").clicked() {
+                open_shell("https://drive.google.com/drive/my-drive");
+            }
+        });
+        if !self.client_switch_status.is_empty() {
+            note(ui, p, &self.client_switch_status);
+        }
+    }
+
+    fn draw_storage(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let q = self.state.lock().unwrap().quota.clone();
+        heading(ui, p, "Drive storage");
+        if q.total <= 0 {
+            note(ui, p, "Google has not reported the storage yet.");
+        } else {
+            let used = (q.total - q.free).max(q.used);
+            line(ui, &format!("{} free", format_bytes_short(q.free as f64)), display(30.0), p.ink);
+            note(ui, p, &format!(
+                "{} used of {}, with {} in the trash.",
+                format_bytes_short(used as f64),
+                format_bytes_short(q.total as f64),
+                format_bytes_short(q.trashed as f64)
+            ));
+            ui.add_space(4.0);
+            progress_bar(ui, p, "account_quota", used as f32 / q.total as f32, Tone::Arrived, 8.0);
+        }
+        ui.add_space(6.0);
+        if button(ui, p, Btn::Plain, icon::REFRESH, "Check again").clicked() {
+            let st = self.state.clone();
+            thread::spawn(move || refresh_accounts_and_quota(st));
+        }
+    }
+
+    fn draw_remotes(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let (remotes, active) = {
+            let s = self.state.lock().unwrap();
+            (s.remotes.clone(), s.config.remote.clone())
+        };
+        theme::title_row(ui, p, "Accounts on this laptop", |ui| {
+            if button(ui, p, Btn::Plain, icon::ADD, "Add another").clicked() {
+                let free = (2..).map(|n| format!("gdrive{n}")).find(|n| !remotes.iter().any(|r| r.name.eq_ignore_ascii_case(n)));
+                self.draft_remote = free.unwrap_or_default();
+                self.auth_dirty = true;
+                self.client_switch_status = format!("Press Sign in to connect '{}'.", self.draft_remote);
+            }
+        });
+        if remotes.is_empty() {
+            note(ui, p, "None yet.");
+        }
+        for r in &remotes {
+            let current = r.name.eq_ignore_ascii_case(&active);
+            ui.horizontal(|ui| {
+                ui.set_min_height(44.0);
+                ui.label(RichText::new(&r.name).font(semibold(14.5)).color(p.ink));
+                ui.add_space(12.0);
+                if !r.has_token {
+                    state_word(ui, p, icon::WARNING, "Needs sign-in", Tone::Bad);
+                } else if current {
+                    state_word(ui, p, icon::CHECK, "In use", Tone::Arrived);
+                }
+                ui.label(RichText::new(if r.has_custom_client { "Own client" } else { "Shared client" }).font(body(13.0)).color(p.muted));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if button(ui, p, Btn::Plain, "", "Disconnect").clicked() {
+                        let (st, name) = (self.state.clone(), r.name.clone());
+                        thread::spawn(move || disconnect_remote(st, &name));
+                    }
+                    if !current && button(ui, p, Btn::Plain, "", "Use this one").clicked() {
+                        self.draft_remote = r.name.clone();
+                        self.draft_root_id = r.root_folder_id.clone();
+                        if !r.client_id.is_empty() {
+                            self.draft_client_id = r.client_id.clone();
+                        }
+                        self.draft_client_secret.clear();
+                        self.auth_dirty = false;
+                        let (st, name) = (self.state.clone(), r.name.clone());
+                        thread::spawn(move || select_remote(st, &name));
+                    }
+                });
+            });
+        }
+    }
+
+    fn draw_client(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let has_secret = !self.state.lock().unwrap().config.client_secret.is_empty();
+        theme::title_row(ui, p, "Your Google client", |ui| {
+            if button(ui, p, Btn::Plain, icon::OPEN, "Import JSON file").clicked() {
+                pick(ui.ctx(), &self.picked_oauth_json, || {
+                    rfd::FileDialog::new().add_filter("Google client JSON", &["json"]).pick_file()
+                });
+            }
+        });
+        note(ui, p, "Google gives your own client its own speed limit. Both values stay in config.json on this laptop.");
+        ui.add_space(4.0);
+        let secret_hint = if has_secret { "Saved. Type to replace it." } else { "Client secret" };
+        let mut touched = false;
+        let mut left_field = false;
+        ui.columns(2, |cols| {
+            let fields: [(usize, &str, &mut String, &str, bool); 4] = [
+                (0, "Client id", &mut self.draft_client_id, "apps.googleusercontent.com", false),
+                (1, "Client secret", &mut self.draft_client_secret, secret_hint, true),
+                (0, "Account name", &mut self.draft_remote, "gdrive", false),
+                (1, "Drive folder id", &mut self.draft_root_id, "Blank uses My Drive", false),
+            ];
+            for (col, label, value, hint, hidden) in fields {
+                let edit = TextEdit::singleline(value).hint_text(hint).password(hidden).desired_width(f32::INFINITY);
+                let r = field(&mut cols[col], p, label, edit);
+                touched |= r.changed();
+                left_field |= r.lost_focus();
+            }
+        });
+        self.auth_dirty |= touched;
+        if left_field && self.auth_dirty {
+            self.flush_dirty_to_state();
+        }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if button(ui, p, Btn::Plain, icon::SAVE, "Save client").clicked() {
+                self.draft_remote = sanitize_remote_name(&self.draft_remote);
+                self.auth_dirty = true;
+                self.flush_dirty_to_state();
+                self.draft_client_secret.clear();
+                self.toast("Client saved", "Kept in config.json on this laptop.", ToastKind::Ok);
+            }
+            if button(ui, p, Btn::Plain, icon::LINK, "Google Cloud Console").clicked() {
+                open_shell("https://console.cloud.google.com/apis/credentials");
+            }
+            if button(ui, p, Btn::Plain, icon::LINK, "How to make one").clicked() {
+                open_shell("https://rclone.org/drive/#making-your-own-client-id");
+            }
+        });
+    }
+}

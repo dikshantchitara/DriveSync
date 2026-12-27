@@ -5,11 +5,25 @@ client_secret_*.json
 config.json
 portable.txt
 
-# Build outputs and SDKs
+# Rust build & vendored package outputs
+target/
+DriveSync-Rust/target/
+DriveSync-Rust/vendor/
+DriveSync-Rust/.cargo/
+DriveSync-Rust/dist/*
+!DriveSync-Rust/dist/README.txt
+
+# Legacy C# build outputs & SDKs
+DriveSync-CSharp/webview2-sdk/
+DriveSync-CSharp/webview2_profile/
+DriveSync-CSharp/ui_profile/
+DriveSync-CSharp/*.exe
+DriveSync-CSharp/*.dll
+
+# Build outputs
 dist/*
 !dist/DriveSync.exe
 !dist/README.txt
-webview2-sdk/
 *.exe
 !dist/DriveSync.exe
 *.dll
@@ -17,6 +31,7 @@ webview2-sdk/
 
 # Runtime data and logs
 logs/
+staging/
 ui_profile/
 webview2_profile/
 vfs-cache/

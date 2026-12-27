@@ -1,106 +1,69 @@
 # DriveSync
 
-DriveSync is a lightweight, portable Windows desktop application for **safe, one-way Google Drive backups**. Built as a native .NET Framework tray & WebView2 host over `rclone`, it gives you a clean visual dashboard to back up local folders to Google Drive without risking accidental cloud deletions.
+DriveSync copies folders from a Windows laptop to Google Drive, one way. It is a small native Rust app (`eframe`/`egui`) that drives `rclone`, with no .NET or WebView2.
+
+---
+
+## Signature & Author
+
+- **~DC27 (Dikshant Chitara)**
+- **GitHub Profile:** [https://github.com/dikshantchitara](https://github.com/dikshantchitara)
+- **Repository:** [https://github.com/dikshantchitara/DriveSync](https://github.com/dikshantchitara/DriveSync)
 
 ---
 
 ## What Problem It Solves
 
-Standard cloud sync clients and raw CLI backup scripts each have painful trade-offs:
-
 1. **Two-way sync tools can silently delete your cloud backups**
-   - If you delete a file locally to free up disk space—or a folder is temporarily unavailable—standard sync clients propagate that deletion to Google Drive.
-   - **DriveSync's solution:** Syncs are strictly **one-way copies** (`rclone copy`). Files with matching path and size (or size + modified time) are skipped, and Drive files are **never deleted during sync**. Removing remote-only files happens exclusively in the **Drive-only** review tab, where you explicitly inspect, select, and confirm moving chosen items to Google Drive Trash.
+   - Syncs are strictly **one-way copies** (`rclone copy`). Matching files are skipped, and Drive files are **never deleted during sync**. Removing remote-only files happens exclusively in the **Only on Drive** tab after explicit selection and confirmation.
 
 2. **Shared OAuth credentials hit Google Drive rate limits**
-   - Public/shared OAuth apps share API quotas across all users, throttling large backups.
-   - **DriveSync's solution:** Supports switching seamlessly between the shared `rclone` OAuth client and your own Google Cloud **Desktop** OAuth Client ID and Secret for dedicated quota and higher throughput.
+   - Uses your own Google Cloud **Desktop** OAuth client ID and secret, kept in `config.json` on your laptop.
 
 3. **Laptop interruptions break long backups**
-   - Sleep, shutdowns, Wi-Fi drops, or metered mobile hotspots normally force long uploads to start over or burn data.
-   - **DriveSync's solution:** Writes session checkpoints (`logs/checkpoint.json`) so unfinished runs automatically resume on relaunch, pauses automatically on metered Windows networks, retries dropped connections, and collects any failed files so you can re-upload only what failed.
+   - Finished folders are remembered (`logs/checkpoint.json`), so Resume carries on where the copy stopped.
+   - A lost connection is waited out, however long it takes. A setting `rclone` rejects stops the copy once and names the cause. A few files that fail do not hold up the other folders; **Retry failed** sends them again.
 
 4. **Developer & cache folders bloat cloud storage**
-   - Backing up project directories often uploads gigabytes of `node_modules`, `.venv`, `.git`, `.next`, or `__pycache__`.
-   - **DriveSync's solution:** Ships with sensible exclusion patterns in [`exclude.txt`](exclude.txt) (using `**/` rules for nested directories), quick preset chips (`dist`, `build`, `cache`, `logs`), and a pre-upload **Preview** scan to inspect file counts before transferring anything.
+   - Uses [`exclude.txt`](exclude.txt) rules (`**/node_modules/**`, `**/.venv*/**`, `**/.git/**`, etc.), quick preset chips, and a pre-upload **Preview** scan showing file counts, largest subfolders, and busiest subfolders.
 
-5. **Raw `rclone` CLI flags are hard to tune and monitor**
-   - Choosing safe `--transfers`, `--checkers`, `--drive-chunk-size`, and buffer limits without exhausting RAM or triggering API throttling takes trial and error.
-   - **DriveSync's solution:** Provides curated speed presets, automatic chunk/buffer clamping (`transfers × chunk` safety cap), real-time upload speed graphs, per-file progress, and structured logs in a single-file portable executable.
+5. **Files pasted into the drive letter seemed stuck**
+   - Every file still on its way from the drive letter is listed with its progress. DriveSync asks before turning the letter off while files are unsent, and closing the app leaves those uploads running.
 
 ---
 
-## How It Works
+## The app
 
-```text
-┌──────────────────────────────────────────────────────────────────────┐
-│                         DriveSync.exe (WinForms)                     │
-│  • Single-instance Mutex + System Tray host                          │
-│  • Local HTTP API & UI server (http://127.0.0.1:48219)               │
-│  • WebView2 dashboard (ui/index.html, app.js, app.css)               │
-│  • Windows NetworkListManager check (metered network detection)      │
-│  • FileSystemWatcher for auto-syncing modified mapped folders        │
-└───────────────────────────────┬──────────────────────────────────────┘
-                                │ spawns & monitors via --rc (port 5572)
-                                ▼
-┌──────────────────────────────────────────────────────────────────────┐
-│                            rclone.exe                                │
-│  • One-way copy: rclone copy (never deletes remote files)            │
-│  • Dry-run preview, Drive-only diff scan, & trash-only cleanup       │
-│  • Drive browsing (lsjson), folder downloads, & WinFsp mount         │
-└──────────────────────────────────────────────────────────────────────┘
-```
-
-### Runtime & Portable Behavior
-- When built with [`build-portable.ps1`](build-portable.ps1), `DriveSync.exe` embeds the `ui/` assets, WebView2 managed/native DLLs, and `rclone.exe` inside the executable.
-- On first launch, it extracts the runtime files alongside `DriveSync.exe` and writes `portable.txt` so `config.json`, `exclude.txt`, and `logs/` remain portable in the same directory (otherwise falling back to `%LocalAppData%\DriveSync`).
-- Credentials (`config.json`, OAuth client secrets) are **never** embedded in the compiled binary.
-
----
-
-## Features by View
-
-- **Dashboard**: Live upload speed chart, overall progress bar, active parallel file transfers, failed-file retry controls, recent run history, skipped-file list, mapped folder overview, and Drive storage quota.
-- **Accounts**: Connect multiple Google accounts, inspect storage usage, switch active remotes, set a custom Drive root folder ID, and toggle between the shared `rclone` OAuth client and a custom Google Cloud Desktop OAuth client.
-- **Folders**: Add, enable/disable, reorder, or run single-folder syncs; manage `exclude.txt` patterns and preview upload counts before syncing.
-- **Drive-only**: Compare mapped folders against Google Drive to list files that exist on Drive but not locally, filter by name/path, keep items, or move selected items to Google Drive Trash.
-- **Library**:
-  - **Download a Drive folder** locally without deleting anything (skips same-size matches).
-  - **Browse Google Drive** directly in the app without needing a mounted drive.
-  - **Drive letter mount** (optional, requires [WinFsp](https://winfsp.dev/)): mount My Drive or a subfolder as a Windows drive letter (e.g., `G:`) with VFS cache management.
-- **Logs**: Filterable real-time stream (`All`, `Uploaded`, `Errors`, `Notices`), text search, and one-click access to the `logs/` folder.
-- **Speed & Automation**:
-  - Speed presets: **Balanced** (`12` transfers, `128 MB` chunk), **Large files** (`8`, `256 MB`), **High concurrency** (`24`, `64 MB`), plus custom `checkers`, `pacer` sleep, TPS limit, upload order, and comparison mode (`size` or `size + modtime`).
-  - Bandwidth cap & **Quiet hours** schedule.
-  - Pause automatically on metered connections.
-  - Watch folders for changes, pipeline the next folder, run hourly via Windows Task Scheduler (`DriveSync_Hourly`), start minimized in tray at login, and resume unfinished runs on launch.
+- **Dashboard**: one lane per folder, from this laptop to Google Drive, with the files on the way, the speed, and past runs.
+- **Folders**: choose, order and zip folders, and edit the exclude rules. Rules are checked with `rclone` before they are saved.
+- **Drive letter**: show Google Drive as a disk (needs WinFsp), browse Drive, and bring a folder back.
+- **Only on Drive**: files Drive has and the laptop does not. Restore them or move them to the Drive trash.
+- **Logs**, **Account** and **Settings**.
+- `Ctrl+K` finds any page or action. There is a night and a day look. Motion follows the Windows animation setting.
 
 ### Command-Line Flags
-`DriveSync.exe` supports the following startup arguments:
-- `--headless` — Start the background host without opening the dashboard window.
+- `--headless` — Start the background host & tray without opening the GUI window.
 - `--minimized` — Start minimized in the system tray.
-- `--sync-now` — Trigger a sync immediately on startup (or signal the already-running instance to start syncing).
+- `--sync-now` — Trigger a sync immediately (or signal the running instance).
+- `--preview-ui` — Open the UI beside a running copy of DriveSync without touching it.
+- `--tab <name>` — Open on a given page, for example `--tab Folders`.
 
 ---
 
 ## Building from Source
 
 ### Prerequisites
-- **Windows 10 or 11** (includes .NET Framework 4.x `csc.exe` at `C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe`)
-- **Microsoft Edge WebView2 Runtime** (pre-installed on most Windows 10/11 systems)
-- **WebView2 SDK binaries** placed under `webview2-sdk\pkg\lib\net462\` (`Microsoft.Web.WebView2.Core.dll`, `Microsoft.Web.WebView2.WinForms.dll`) and `WebView2Loader.dll`
-- **`rclone.exe`** (optional locally — `build-portable.ps1` automatically checks WinGet packages or downloads the latest Windows amd64 release if missing)
-- **WinFsp** *(optional, runtime only)* — Only needed if you want to mount Google Drive as a Windows drive letter.
+- **Rust** (`stable-x86_64-pc-windows-gnu`)
+- **WinLibs MinGW-w64 (MSVCRT)** (`gcc.exe`, `dlltool.exe`, `windres.exe`)
+- **`rclone.exe`** beside `DriveSync.exe` (auto-downloaded if missing)
+- **WinFsp** *(optional, runtime only)* for Drive letter mounting
 
 ### Build Command
-Run from PowerShell in the repository root:
-
 ```powershell
 .\build-portable.ps1
 ```
 
-This compiles `src\DriveSync.cs` and `src\DriveSync.Extra.cs`, embeds the UI and runtime dependencies, verifies all manifest resources, and outputs a standalone portable executable to:
-
+This runs `cargo test`, compiles `target\release\DriveSync.exe`, and outputs:
 ```text
 dist\DriveSync.exe
 ```
@@ -110,23 +73,31 @@ dist\DriveSync.exe
 ## Repository Structure
 
 ```text
+├── Cargo.toml           # Rust package manifest & dependencies
+├── build.rs             # Multi-res .ico logo generator & Windows resource compiler
 ├── src/
-│   ├── DriveSync.cs          # Main WinForms/tray host, HTTP API, sync engine, rclone runner
-│   └── DriveSync.Extra.cs    # Portable extraction, network cost check, watchers, Drive browser/download
-├── ui/
-│   ├── index.html            # Dashboard & tab views
-│   ├── app.js                # Frontend state polling & UI interactions
-│   ├── app.css               # Component & layout styles
-│   ├── base.css              # Base styles
-│   └── tokens.css            # Design tokens (light & dark themes)
-├── build-portable.ps1        # Single-file portable executable builder
-├── exclude.txt               # Default rclone exclusion patterns
-└── .gitignore                # Excludes secrets, keys, builds, SDKs, and runtime logs/profiles
+│   ├── main.rs          # Entry point, CLI flags, mutex, startup orchestration
+│   ├── config.rs        # Portable paths, config.json compatibility, exclude rules
+│   ├── state.rs         # Shared state, checkpoints, history, summary, logs
+│   ├── win.rs           # Window frame colours, metered network, processes, registry, tasks
+│   ├── logo.rs          # Custom geometric DriveSync vector & raster logo
+│   ├── tray.rs          # Native Windows system tray icon & context menu
+│   ├── theme.rs         # Night and Day colours, shared controls, motion, speed chart
+│   ├── rclone.rs        # Sync loop, --rc live stats, JSON log tailer, pipeline, zip, retry
+│   ├── review.rs        # Drive-only diff scan, safe restore, Drive trash
+│   ├── library.rs       # Drive browser, folder/file download, WinFsp mount & VFS cache
+│   ├── watcher.rs       # Recursive folder watcher with 12s debounce
+│   ├── ipc.rs           # Local 127.0.0.1:48219 single-instance IPC server
+│   ├── fonts.rs         # Fonts that ship with Windows
+│   ├── ui.rs            # Window, navigation, dialogs, Ctrl+K
+│   ├── ui/              # One file per page
+│   └── sync_tests.rs    # End-to-end sync tests with a real rclone.exe
+├── build-portable.ps1   # Test & release packager outputting dist\DriveSync.exe
+└── exclude.txt          # Default rclone exclusion patterns
 ```
 
 ---
 
 ## Security & Privacy Notes
 
-- Never commit `config.json`, `client_secret_*.json`, or SSH keys (`dc`, `dc.pub`) — these are excluded by [`.gitignore`](.gitignore).
-- Each user authenticates with their own Google account (and optionally their own Google Cloud Desktop OAuth credentials) at runtime.
+- `config.json`, `client_secret_*.json`, and SSH keys (`dc`, `dc.pub`) are never embedded in the binary and remain excluded by [`.gitignore`](.gitignore).
