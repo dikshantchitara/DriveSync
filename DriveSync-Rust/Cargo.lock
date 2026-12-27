@@ -733,6 +733,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_extras",
+ "flate2",
  "notify",
  "raw-window-handle",
  "rfd",

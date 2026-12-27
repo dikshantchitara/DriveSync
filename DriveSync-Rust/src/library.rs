@@ -61,7 +61,7 @@ pub fn begin_preview_scan(state: AppHandle, local_path: &str) {
                 let p = entry.path();
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if p.is_dir() {
-                    if is_excluded_rel(&name, &patterns) {
+                    if is_excluded_rel(&format!("{name}/"), &patterns) {
                         continue;
                     }
                     let (mut sub_files, mut sub_bytes) = (0i64, 0i64);
@@ -128,7 +128,7 @@ fn walk_preview(
         let p = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         let child = format!("{rel}/{name}");
-        if is_excluded_rel(&child, patterns) {
+        if p.is_dir() && is_excluded_rel(&format!("{child}/"), patterns) || is_excluded_rel(&child, patterns) {
             continue;
         }
         if p.is_file() {
@@ -689,8 +689,8 @@ pub fn try_auto_mount_on_launch(state: AppHandle) {
 fn mount_args(source: &str, letter: &str, cache_dir: &Path, log_file: &Path) -> Vec<String> {
     let mut args: Vec<String> = ["mount", source, &format!("{letter}:")].map(String::from).to_vec();
     args.extend(["--vfs-cache-mode", "writes", "--vfs-write-back", "5s", "--drive-use-trash", "--dir-cache-time", "30s"].map(String::from));
-    // Two at a time: on a slow line, files that finish beat many that are half sent.
-    args.extend(["--transfers", "2", "--log-level", "INFO"].map(String::from));
+    // Drive takes each file over one connection: several at once fill the line.
+    args.extend(["--transfers", "6", "--log-level", "INFO"].map(String::from));
     args.extend(["--cache-dir".into(), cache_dir.to_string_lossy().into_owned()]);
     args.extend(["--log-file".into(), log_file.to_string_lossy().into_owned()]);
     args

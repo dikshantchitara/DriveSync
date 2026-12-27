@@ -4,6 +4,29 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::Command;
 
+/// Puts rclone.exe inside a release build, so DriveSync.exe is the only file needed.
+/// Test and debug builds stay small and use the one beside the repo.
+fn pack_rclone(out_dir: &std::path::Path) {
+    let source = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../rclone.exe");
+    println!("cargo:rerun-if-changed={}", source.display());
+    let packed = out_dir.join("rclone.exe.gz");
+    let mut out = File::create(&packed).unwrap();
+    if env::var("PROFILE").as_deref() != Ok("release") {
+        return;
+    }
+    match File::open(&source) {
+        Ok(mut exe) => {
+            let mut gz = flate2::write::GzEncoder::new(out, flate2::Compression::best());
+            std::io::copy(&mut exe, &mut gz).unwrap();
+            gz.finish().unwrap();
+        }
+        Err(_) => {
+            let _ = out.flush();
+            println!("cargo:warning=rclone.exe is not beside the repo: this build downloads it at first start");
+        }
+    }
+}
+
 /// Generates a multi-resolution Windows `.ico` from the DriveSync geometric logo
 /// and compiles it via `windres` (GNU toolchain) so DriveSync.exe has a crisp
 /// Explorer/taskbar icon out of the box.
@@ -16,6 +39,7 @@ fn main() {
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    pack_rclone(&out_dir);
     let ico_path = out_dir.join("drivesync.ico");
     let rc_path = out_dir.join("drivesync.rc");
     let res_obj = out_dir.join("drivesync_res.o");
@@ -37,6 +61,7 @@ fn main() {
              BEGIN\n\
                VALUE \"CompanyName\", \"~DC27 (Dikshant Chitara)\"\n\
                VALUE \"FileDescription\", \"DriveSync - One-Way Google Drive Backup (Rust)\"\n\
+               VALUE \"LegalCopyright\", \"Copyright (c) 2026 DC27 (Dikshant Chitara). Free to use. Not to be copied, changed or sold.\"\n\
                VALUE \"FileVersion\", \"2.0.0.0\"\n\
                VALUE \"InternalName\", \"DriveSync\"\n\
                VALUE \"OriginalFilename\", \"DriveSync.exe\"\n\

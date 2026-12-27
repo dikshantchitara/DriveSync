@@ -146,6 +146,8 @@ impl Default for SyncStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SyncCheckpoint {
+    /// Unix seconds: every edit before this is on Drive.
+    pub since: i64,
     pub resumable: bool,
     pub user_hold: bool,
     pub dry_run: bool,
@@ -376,7 +378,7 @@ pub struct SharedState {
     /// Why the copy stopped, in words the user can act on.
     pub pause_message: String,
     pub last_rclone_error: String,
-    pub watch_timer_active: bool,
+    pub changes: crate::changes::Changes,
     pub shutting_down: bool,
     pub stop_requested: bool,
     pub user_hold: bool,
@@ -421,11 +423,10 @@ pub struct SharedState {
     pub last_progress_log_checks: i64,
     pub last_progress_log_transfers: i64,
 
-    // UI wake / focus / watcher dirty counter
+    // UI wake / focus
     pub main_hwnd: isize,
     pub request_focus: bool,
     pub request_exit: bool,
-    pub watcher_generation: u64,
 }
 
 pub type AppHandle = Arc<Mutex<SharedState>>;
@@ -471,7 +472,7 @@ impl SharedState {
             rc_port: 0,
             pause_message: String::new(),
             last_rclone_error: String::new(),
-            watch_timer_active: false,
+            changes: Default::default(),
             shutting_down: false,
             stop_requested: false,
             user_hold: false,
@@ -514,7 +515,6 @@ impl SharedState {
             main_hwnd: 0,
             request_focus: false,
             request_exit: false,
-            watcher_generation: 0,
         }
     }
 

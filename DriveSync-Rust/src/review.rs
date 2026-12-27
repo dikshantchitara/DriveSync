@@ -1,5 +1,5 @@
 use crate::config::{is_excluded_rel, load_exclude_patterns, FolderMapping};
-use crate::rclone::{run_rclone_exit, spawn_no_window, trim_err};
+use crate::rclone::{exclude_args, run_rclone_exit, spawn_no_window, trim_err};
 use crate::state::{AppHandle, ReviewItem, ReviewSnapshot};
 use chrono::Local;
 use std::collections::{HashMap, HashSet};
@@ -160,7 +160,8 @@ fn collect_local(root: &Path, current: &Path, set: &mut HashSet<String>, pattern
         } else {
             format!("{rel_base}/{name}")
         };
-        if is_excluded_rel(&child, patterns) {
+        let probe = if meta.is_dir() { format!("{child}/") } else { child.clone() };
+        if is_excluded_rel(&probe, patterns) {
             continue;
         }
         if meta.is_dir() {
@@ -324,10 +325,7 @@ fn diff_remote(
         "|".into(),
         "--dir-slash".into(),
     ];
-    if exclude_path.exists() {
-        args.push("--exclude-from".into());
-        args.push(exclude_path.to_string_lossy().into_owned());
-    }
+    args.extend(exclude_args(exclude_path));
     {
         state.lock().unwrap().review.status = format!("Listing {root}");
     }

@@ -1,10 +1,9 @@
 use crate::config::{is_excluded_rel, load_exclude_patterns, FolderMapping};
 use crate::state::AppHandle;
+use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
 
 pub struct FolderWatcherManager {
     watchers: Vec<RecommendedWatcher>,
@@ -43,19 +42,19 @@ impl FolderWatcherManager {
             let folder_cap = fm.clone();
 
             let res = notify::recommended_watcher(move |res: Result<Event, notify::Error>| {
-                let Ok(ev) = res else { return };
+                // Windows drops events when thousands arrive at once: compare the folder then.
+                let ev = match res {
+                    Ok(ev) if !ev.need_rescan() => ev,
+                    _ => return crate::changes::too_many(&st, &folder_cap),
+                };
                 if matches!(ev.kind, EventKind::Remove(_)) {
                     return;
                 }
-                let relevant = ev
-                    .paths
-                    .iter()
-                    .any(|p| !should_ignore_watch_event(&folder_cap, p, &logs, &pats));
-                if !relevant {
-                    return;
+                // A folder that was moved in or renamed raises one event for all its files.
+                let look_inside = matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_)));
+                for p in ev.paths.iter().filter(|p| !should_ignore_watch_event(&folder_cap, p, &logs, &pats)) {
+                    crate::changes::edited(&st, &folder_cap, p, &pats, look_inside);
                 }
-                invalidate_checkpoint_folder(&st, &folder_cap);
-                schedule_watched_sync(&st);
             });
 
             if let Ok(mut w) = res {
@@ -68,27 +67,6 @@ impl FolderWatcherManager {
 }
 
 pub type WatcherHandle = Arc<Mutex<FolderWatcherManager>>;
-
-fn is_ignored_watch_path(path: &Path) -> bool {
-    let p = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-    const NOISE: [&str; 14] = [
-        "\\node_modules\\",
-        "\\.git\\",
-        "\\.next\\",
-        "\\__pycache__\\",
-        "\\.venv",
-        "\\venv\\",
-        "\\.data\\",
-        "\\.pytest_cache\\",
-        "\\.ruff_cache\\",
-        "\\dist\\",
-        "\\build\\",
-        ".egg-info\\",
-        "\\thumbs.db",
-        "\\desktop.ini",
-    ];
-    NOISE.iter().any(|n| p.contains(n)) || p.contains("\\.tmp.driveupload\\")
-}
 
 fn should_ignore_watch_event(
     folder: &FolderMapping,
@@ -104,12 +82,8 @@ fn should_ignore_watch_event(
     if !logs_str.is_empty() && cand_str.starts_with(&format!("{logs_str}\\")) {
         return true;
     }
-    if is_ignored_watch_path(full_path) {
-        return true;
-    }
     if !patterns.is_empty() {
-        let root = PathBuf::from(&folder.local_path);
-        if let Ok(rel) = full_path.strip_prefix(&root) {
+        if let Ok(rel) = full_path.strip_prefix(&folder.local_path) {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             if !rel_str.is_empty() && is_excluded_rel(&rel_str, patterns) {
                 return true;
@@ -117,58 +91,4 @@ fn should_ignore_watch_event(
         }
     }
     false
-}
-
-pub fn invalidate_checkpoint_folder(state: &AppHandle, fm: &FolderMapping) {
-    let key = fm.key();
-    let mut s = state.lock().unwrap();
-    let before = s.checkpoint.done.len();
-    s.checkpoint
-        .done
-        .retain(|d| !d.eq_ignore_ascii_case(&key));
-    if s.checkpoint.done.len() != before && s.checkpoint.resumable {
-        s.save_checkpoint();
-    }
-}
-
-fn schedule_watched_sync(state: &AppHandle) {
-    let mut gen = {
-        let mut s = state.lock().unwrap();
-        s.watcher_generation = s.watcher_generation.wrapping_add(1);
-        // One timer serves every event: a checkout or an unzip raises thousands.
-        if std::mem::replace(&mut s.watch_timer_active, true) {
-            return;
-        }
-        s.watcher_generation
-    };
-    let st = state.clone();
-    thread::spawn(move || {
-        loop {
-            thread::sleep(Duration::from_secs(12));
-            let mut s = st.lock().unwrap();
-            if s.watcher_generation == gen || s.shutting_down {
-                s.watch_timer_active = false;
-                break;
-            }
-            gen = s.watcher_generation;
-        }
-        let should_run = {
-            let mut s = st.lock().unwrap();
-            if s.shutting_down || !s.config.watch_folders {
-                false
-            } else if s.user_hold || s.stop_requested || s.auto_start_blocked() {
-                s.watch_restart = false;
-                false
-            } else if s.sync.running {
-                s.watch_restart = true;
-                false
-            } else {
-                s.stop_requested = false;
-                true
-            }
-        };
-        if should_run {
-            crate::rclone::start_sync(st, false, false, false);
-        }
-    });
 }

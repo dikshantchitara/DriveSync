@@ -27,7 +27,7 @@ fn setup(name: &str, folders: &[&str], excludes: &str) -> Option<(AppHandle, Pat
     CONF.call_once(|| {
         fs::create_dir_all(root().join("remote")).unwrap();
         let conf = root().join("rclone.conf");
-        fs::write(&conf, format!("[fake]\ntype = alias\nremote = {}\n", root().join("remote").display())).unwrap();
+        fs::write(&conf, format!("[fake]\ntype = alias\nremote = {}\ntoken = {{\"access_token\":\"test\"}}\n", root().join("remote").display())).unwrap();
         std::env::set_var("RCLONE_CONFIG", &conf);
     });
     let base = root().join(name);
@@ -101,10 +101,125 @@ fn a_change_in_a_finished_folder_does_not_pause_the_run() {
     };
     start_sync(st.clone(), false, true, true);
     wait_for(&st, 15, "first folder", |s| s.checkpoint.done_contains(&first.key()));
-    crate::watcher::invalidate_checkpoint_folder(&st, &first);
+    // An edit there goes up by itself while the second folder is still copying.
+    let note = base.join("one").join("note.txt");
+    fs::write(&note, "two").unwrap();
+    crate::changes::edited(&st, &first, &note, &[], true);
     wait_for(&st, 30, "run ends", |s| !s.sync.running);
     let s = st.lock().unwrap();
     assert!(!s.user_hold && !s.checkpoint.user_hold, "nobody pressed Pause: {}", s.sync.last_status);
     assert!(s.sync.last_completed, "{}", s.sync.last_status);
     assert!(root().join("remote/changed/two/big.bin").exists());
+    drop(s);
+    wait_for(&st, 20, "the edit reaches Drive", |_| remote("changed/one/note.txt") == "two");
+}
+
+fn remote(path: &str) -> String {
+    fs::read_to_string(root().join("remote").join(path)).unwrap_or_default()
+}
+
+/// Saves files the way editors do and checks what Drive ends up with.
+#[test]
+fn an_edit_replaces_the_file_on_drive() {
+    let Some((st, base)) = setup("edit", &["code"], "node_modules/**\r\n*.log\r\n") else { return };
+    let code = base.join("code");
+    fs::create_dir_all(code.join("src")).unwrap();
+    fs::write(code.join("src/app.js"), "let a = 1;").unwrap();
+    start_sync(st.clone(), false, true, true);
+    wait_for(&st, 20, "first copy", |s| s.sync.last_completed && !s.sync.running);
+    assert_eq!(remote("edit/code/src/app.js"), "let a = 1;");
+
+    st.lock().unwrap().config.watch_folders = true;
+    let mut watch = crate::watcher::FolderWatcherManager::new();
+    watch.reload(&st);
+    // Same size and same date: only the contents tell the two apart.
+    let app = code.join("src/app.js");
+    let date = fs::metadata(&app).unwrap().modified().unwrap();
+    fs::write(&app, "let a = 2;").unwrap();
+    fs::File::options().write(true).open(&app).unwrap().set_modified(date).unwrap();
+    // A save through a temporary file, a new folder moved in, and things to leave out.
+    fs::write(code.join("note.tmp~"), "saved").unwrap();
+    fs::rename(code.join("note.tmp~"), code.join("note.txt")).unwrap();
+    fs::create_dir_all(base.join("lib/node_modules/x")).unwrap();
+    fs::write(base.join("lib/util.js"), "util").unwrap();
+    fs::write(base.join("lib/node_modules/x/i.js"), "x").unwrap();
+    fs::rename(base.join("lib"), code.join("lib")).unwrap();
+    fs::create_dir_all(code.join("node_modules/y")).unwrap();
+    fs::write(code.join("node_modules/y/i.js"), "y").unwrap();
+    fs::write(code.join("run.LOG"), "log").unwrap();
+
+    wait_for(&st, 25, "edits reach Drive", |s| s.changes.sending == 0 && s.changes.waiting() == 0 && s.changes.sent.len() >= 3);
+    assert_eq!(remote("edit/code/src/app.js"), "let a = 2;");
+    assert_eq!(remote("edit/code/note.txt"), "saved");
+    assert_eq!(remote("edit/code/lib/util.js"), "util");
+    let there = |p: &str| root().join("remote/edit/code").join(p).exists();
+    assert!(!there("node_modules") && !there("lib/node_modules") && !there("run.LOG"));
+    let s = st.lock().unwrap();
+    assert_eq!(s.changes.sent.len(), 3, "{:?}", s.changes.sent);
+    assert!(s.history.len() <= 1, "an edit must not start a full copy");
+}
+
+#[test]
+fn edits_made_while_closed_are_found_at_the_next_start() {
+    let Some((st, base)) = setup("closed", &["docs"], "*.skip\r\n") else { return };
+    start_sync(st.clone(), false, true, true);
+    wait_for(&st, 20, "first copy", |s| s.sync.last_completed && !s.sync.running);
+    assert!(st.lock().unwrap().checkpoint.since > 0);
+    fs::write(base.join("docs/note.txt"), "DOCS").unwrap();
+    st.lock().unwrap().config.watch_folders = true;
+    crate::changes::catch_up(&st);
+    wait_for(&st, 20, "the edit reaches Drive", |_| remote("closed/docs/note.txt") == "DOCS");
+}
+
+/// Two copies of one folder at once would leave doubled files on Drive.
+#[test]
+fn a_copy_left_by_the_last_window_finishes_before_the_folder_is_copied_again() {
+    let Some((st, base)) = setup("handover", &["f"], "") else { return };
+    fs::write(base.join("f/big.bin"), vec![7u8; 6 << 20]).unwrap();
+    let rclone = st.lock().unwrap().rclone_path.clone();
+    let mut left = std::process::Command::new(rclone)
+        .args(["copy", &base.join("f").to_string_lossy(), "fake:handover/f", "--bwlimit", "2M", "--log-file"])
+        .arg(base.join("logs/sync_side.jsonl"))
+        .spawn()
+        .unwrap();
+    crate::rclone::adopt_side_copy(&st);
+    assert_eq!(st.lock().unwrap().side_rclone_pid, Some(left.id()));
+    start_sync(st.clone(), false, true, true);
+    wait_for(&st, 30, "the copy ends", |s| s.sync.last_completed && !s.sync.running);
+    assert!(left.try_wait().unwrap().is_some_and(|c| c.success()), "the earlier copy was cut short");
+    let s = st.lock().unwrap();
+    assert_eq!((s.sync.transfers, s.sync.errors), (0, 0), "files were sent twice");
+}
+
+/// The app and rclone must agree on what is left out, or a cache folder slips through.
+#[test]
+fn the_app_and_rclone_leave_out_the_same_files() {
+    let Some((st, base)) = setup("rules", &["w"], "") else { return };
+    let text = crate::config::normalize_exclude_text(
+        "**/node_modules/**\n.git\n**/.venv*/**\n**/dist/**\n*.log\n/top/only/**\nimg?.png\n{a,b}.txt\nx[0-9].dat\n!no\ndocs/*/old/**",
+    )
+    .replace("!no\r\n", "");
+    let rules_file = base.join("exclude.txt");
+    fs::write(&rules_file, &text).unwrap();
+    let rules = crate::config::load_exclude_patterns(&rules_file);
+    let files = [
+        "node_modules/a.js", "app/node_modules/b/c.js", "Node_Modules2/a.js", ".git/config", "sub/.git/HEAD", "x.git/HEAD", ".gitignore",
+        ".venv/a", "p/.venv312/lib/b", "dist/a", "p/DIST/b", "q/dist", "run.log", "p/RUN.LOG", "log", "top/only/a", "p/top/only/a", "top/b",
+        "img1.png", "p/img2.png", "img12.png", "a.txt", "p/b.txt", "c.txt", "x5.dat", "xy.dat", "docs/v1/old/a", "docs/v1/new/a", "docs/old/a",
+    ];
+    let w = base.join("w");
+    let _ = fs::remove_file(w.join("note.txt"));
+    for f in files {
+        fs::create_dir_all(w.join(f).parent().unwrap()).unwrap();
+        fs::write(w.join(f), "x").unwrap();
+    }
+    let mut args: Vec<String> = vec!["lsf".into(), w.to_string_lossy().into_owned(), "-R".into(), "--files-only".into()];
+    args.extend(crate::rclone::exclude_args(&rules_file));
+    let out = std::process::Command::new(&st.lock().unwrap().rclone_path).args(&args).output().unwrap();
+    let mut theirs: Vec<String> = String::from_utf8_lossy(&out.stdout).lines().map(str::to_string).collect();
+    let mut ours: Vec<String> = files.iter().filter(|f| !crate::config::is_excluded_rel(f, &rules)).map(|f| f.to_string()).collect();
+    theirs.sort_by_key(|f| f.to_lowercase());
+    ours.sort_by_key(|f| f.to_lowercase());
+    assert_eq!(ours, theirs, "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!theirs.iter().any(|f| f.starts_with("node_modules/")));
 }

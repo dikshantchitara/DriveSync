@@ -6,7 +6,7 @@ use crate::rclone::{
 };
 use crate::state::ToastKind;
 use crate::theme::{self, 
-    body, button, display, field, heading, icon, line, note, notice, pair, panel, progress_bar,
+    body, button, display, field, heading, icon, line, note, notice, pair, panel, progress_bar, setting,
     semibold, state_word, Btn, Palette, Tone,
 };
 use crate::win::open_shell;
@@ -15,7 +15,7 @@ use egui::{Align, Layout, RichText, TextEdit};
 use std::thread;
 
 impl DriveSyncApp {
-    fn start_custom_oauth_auth(&mut self) {
+    pub(super) fn start_custom_oauth_auth(&mut self) {
         let sync_running = self.state.lock().unwrap().sync.running;
         if sync_running {
             self.client_switch_status = "Pause the copy first, then sign in.".into();
@@ -39,7 +39,7 @@ impl DriveSyncApp {
                 s.config.client_secret.trim().to_string()
             };
             if final_cid.is_empty() || final_csec.is_empty() {
-                let msg = "Add your Google client below first: import its JSON file, or type the client id and secret.";
+                let msg = "Follow the steps on this page first. They end with a file from Google that DriveSync needs to sign in.";
                 s.auth_error = msg.into();
                 
                 self.client_switch_status = msg.into();
@@ -88,11 +88,52 @@ impl DriveSyncApp {
             notice(ui, p, Tone::Bad, "Google sign-in needs attention", &error, |_| {});
             ui.add_space(8.0);
         }
+        if self.state.lock().unwrap().config.client_id.trim().is_empty() {
+            panel(ui, p, |ui| self.draw_first_steps(ui, p));
+            ui.add_space(8.0);
+        }
         pair(ui, p, self, "account", |a, ui| a.draw_current(ui, p), |a, ui| a.draw_storage(ui, p));
         ui.add_space(8.0);
         panel(ui, p, |ui| self.draw_remotes(ui, p));
         ui.add_space(8.0);
         panel(ui, p, |ui| self.draw_client(ui, p));
+    }
+
+    /// Google only lets an app into a Drive through a client, and rclone's public one is
+    /// being shut down. Each person makes their own, once.
+    fn draw_first_steps(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        heading(ui, p, "Connect your Google Drive");
+        note(ui, p, "Google asks for this once. It takes about ten minutes, costs nothing, and keeps your files between you and Google.");
+        ui.add_space(8.0);
+        const STEPS: [(&str, &str, &str, &str); 4] = [
+            ("Make a project", "Any name will do, such as DriveSync.", "Open", "https://console.cloud.google.com/projectcreate"),
+            ("Turn on the Drive API", "Press Enable on the page that opens.", "Open", "https://console.cloud.google.com/apis/library/drive.googleapis.com"),
+            (
+                "Set up the sign-in page",
+                "Pick External and fill in the names it asks for. Then open Audience and press Publish app, or Google signs you out every 7 days.",
+                "Open",
+                "https://console.cloud.google.com/auth/overview",
+            ),
+            ("Make the client", "Pick Desktop app as the type, press Create, then Download JSON.", "Open", "https://console.cloud.google.com/auth/clients/create"),
+        ];
+        for (i, (title, help, open, url)) in STEPS.iter().enumerate() {
+            setting(ui, p, &format!("{}. {title}", i + 1), help, |ui| {
+                if button(ui, p, Btn::Plain, icon::LINK, open).clicked() {
+                    open_shell(url);
+                }
+            });
+        }
+        setting(ui, p, "5. Upload that file", "It is saved, and Google's sign-in opens. If Google says the app is not verified, press Advanced and go on: it is your own. You stay signed in from then on.", |ui| {
+            if button(ui, p, Btn::Go, icon::OPEN, "Upload JSON file").clicked() {
+                self.pick_client_file(ui.ctx());
+            }
+        });
+    }
+
+    fn pick_client_file(&self, ctx: &egui::Context) {
+        pick(ctx, &self.picked_oauth_json, || {
+            rfd::FileDialog::new().add_filter("Google client JSON", &["json"]).pick_file()
+        });
     }
 
     fn draw_current(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -111,7 +152,7 @@ impl DriveSyncApp {
             } else if own_client {
                 "Signed in with your own Google client."
             } else {
-                "Signed in with rclone's shared client, which Google slows down. Your own client below is faster."
+                "Signed in with rclone's shared client, which stops working during 2026. Add your own below and sign in again."
             },
         );
         ui.add_space(6.0);
@@ -204,13 +245,11 @@ impl DriveSyncApp {
     fn draw_client(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let has_secret = !self.state.lock().unwrap().config.client_secret.is_empty();
         theme::title_row(ui, p, "Your Google client", |ui| {
-            if button(ui, p, Btn::Plain, icon::OPEN, "Import JSON file").clicked() {
-                pick(ui.ctx(), &self.picked_oauth_json, || {
-                    rfd::FileDialog::new().add_filter("Google client JSON", &["json"]).pick_file()
-                });
+            if button(ui, p, Btn::Plain, icon::OPEN, "Upload JSON file").clicked() {
+                self.pick_client_file(ui.ctx());
             }
         });
-        note(ui, p, "Google gives your own client its own speed limit. Both values stay in config.json on this laptop.");
+        note(ui, p, "Upload the file from Google to sign in, or type the values. They are saved on this laptop, so you sign in only once.");
         ui.add_space(4.0);
         let secret_hint = if has_secret { "Saved. Type to replace it." } else { "Client secret" };
         let mut touched = false;

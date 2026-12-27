@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod changes;
 mod config;
 mod fonts;
 mod ipc;
@@ -49,6 +50,7 @@ fn install_panic_hook(crash_log: PathBuf) {
 }
 
 fn start_telemetry_thread(state: AppHandle) {
+    let mut awake = false;
     thread::spawn(move || loop {
         let app_ram = current_ram_mb();
         let (rclone_ram, _) = rclone_processes_ram_and_pids();
@@ -67,6 +69,11 @@ fn start_telemetry_thread(state: AppHandle) {
                 s.network_metered = metered;
                 s.toasts
                     .retain(|t| t.created.elapsed() < Duration::from_secs(6));
+                let busy = s.sync.running || s.changes.sending > 0 || !s.mount.pending.is_empty();
+                if awake != (busy && s.config.keep_awake) {
+                    awake = !awake;
+                    win::keep_awake(awake);
+                }
             }
         }
         thread::sleep(Duration::from_secs(2));
@@ -122,6 +129,9 @@ fn main() {
     let state = Arc::new(Mutex::new(shared));
     let watchers = Arc::new(Mutex::new(FolderWatcherManager::new()));
     watchers.lock().unwrap().reload(&state);
+
+    let edited = state.clone();
+    thread::spawn(move || changes::catch_up(&edited));
 
     start_telemetry_thread(state.clone());
 

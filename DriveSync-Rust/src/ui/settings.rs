@@ -19,7 +19,7 @@ impl DriveSyncApp {
         heading(ui, p, "Deciding what to send");
         ui.add_space(4.0);
         let mut dirty = false;
-        let picked = |list: &[(&str, &'static str)], v: &str| list.iter().find(|(k, _)| *k == v).map(|(_, l)| *l).unwrap_or("Mixed sizes");
+        let picked = |list: &[(&str, &'static str)], v: &str| list.iter().find(|(k, _)| *k == v).map(|(_, l)| *l).unwrap_or("Large and small together");
         let compare = [
             ("modtime", "Size and date match"),
             ("checksum", "Contents match (slower)"),
@@ -34,11 +34,11 @@ impl DriveSyncApp {
         });
         let order = [
             ("size,descending", "Large files first"),
-            ("mixed", "Mixed sizes"),
+            ("mixed", "Large and small together"),
             ("size,ascending", "Small files first"),
             ("none", "As found"),
         ];
-        setting(ui, p, "Order", "", |ui| {
+        setting(ui, p, "Order", "Large and small together keeps the line full.", |ui| {
             egui::ComboBox::from_id_salt("order").width(200.0).selected_text(picked(&order, &self.draft_order_by)).show_ui(ui, |ui| {
                 for (value, label) in order {
                     dirty |= ui.selectable_value(&mut self.draft_order_by, value.into(), label).changed();
@@ -48,7 +48,7 @@ impl DriveSyncApp {
         setting(ui, p, "Leave files alone after an edit", "Avoids sending a file while it is being written.", |ui| {
             dirty |= ui.add(DragValue::new(&mut self.draft_min_age).range(0..=1440).suffix(" min")).changed();
         });
-        setting(ui, p, "Send changes as they happen", "Starts 12 seconds after the last change in a folder.", |ui| {
+        setting(ui, p, "Send changes as they happen", "Replaces only the edited file, a few seconds after you save it.", |ui| {
             dirty |= switch(ui, p, &mut self.draft_watch, "Send changes as they happen").changed();
         });
         self.settings_dirty |= dirty;
@@ -62,6 +62,7 @@ impl DriveSyncApp {
             ("Start with Windows", "Opens quietly beside the clock.", &mut self.draft_autostart),
             ("Carry on after a restart", "Continues a copy that was cut off.", &mut self.draft_resume),
             ("Copy every hour", "Uses Windows Task Scheduler.", &mut self.draft_hourly),
+            ("Keep the laptop awake", "Only while files are on their way.", &mut self.draft_awake),
             ("Tell me when a copy ends", "", &mut self.draft_notify),
         ] {
             setting(ui, p, label, help, |ui| dirty |= switch(ui, p, value, label).changed());
@@ -74,7 +75,7 @@ impl DriveSyncApp {
         ui.add_space(4.0);
         let mut dirty = false;
         let mut preset = (self.draft_transfers, self.draft_chunk_mb);
-        let options = [((12, 128), "Balanced"), ((8, 256), "Large files"), ((24, 64), "Many small files")];
+        let options = [((16, 64), "Balanced"), ((8, 128), "Large files"), ((48, 16), "Many small files")];
         // An empty option keeps the highlight off when the numbers match no preset.
         if options.iter().any(|(v, _)| *v == preset) {
             dirty |= segments(ui, p, "preset", &options, &mut preset);
@@ -86,7 +87,7 @@ impl DriveSyncApp {
         ui.add_space(8.0);
         let chunk = effective_chunk_mb(self.draft_transfers, self.draft_chunk_mb);
         let memory = self.draft_transfers * (chunk + buffer_mb_for(self.draft_transfers));
-        setting(ui, p, "Files at once", &format!("Uses up to {memory} MB of memory."), |ui| {
+        setting(ui, p, "Files at once", &format!("Each has its own connection to Drive. Uses up to {memory} MB of memory."), |ui| {
             dirty |= ui.add(DragValue::new(&mut self.draft_transfers).range(1..=64)).changed();
         });
         setting(ui, p, "Files compared at once", "", |ui| {
@@ -94,7 +95,7 @@ impl DriveSyncApp {
         });
         setting(ui, p, "Piece size for large files", "", |ui| {
             egui::ComboBox::from_id_salt("chunk").width(100.0).selected_text(format!("{} MB", self.draft_chunk_mb)).show_ui(ui, |ui| {
-                for mb in [32, 64, 128, 256] {
+                for mb in [8, 16, 32, 64, 128] {
                     dirty |= ui.selectable_value(&mut self.draft_chunk_mb, mb, format!("{mb} MB")).changed();
                 }
             });

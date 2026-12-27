@@ -78,7 +78,7 @@ fn default_checkers() -> i32 {
     32
 }
 fn default_chunk_mb() -> i32 {
-    128
+    64
 }
 fn default_pacer_ms() -> i32 {
     10
@@ -90,7 +90,7 @@ fn default_true() -> bool {
     true
 }
 fn default_order_by() -> String {
-    "size,descending".into()
+    "mixed".into()
 }
 fn default_compare_mode() -> String {
     "modtime".into()
@@ -181,6 +181,8 @@ pub struct AppConfig {
     pub quiet_bwlimit_mb: i32,
     pub pause_on_metered: bool,
     #[serde(default = "default_true")]
+    pub keep_awake: bool,
+    #[serde(default = "default_true")]
     pub verbose_skips: bool,
     pub watch_folders: bool,
     pub pipeline_folders: bool,
@@ -221,8 +223,9 @@ impl Default for AppConfig {
             quiet_end_hour: 7,
             quiet_bwlimit_mb: 1,
             pause_on_metered: false,
+            keep_awake: true,
             verbose_skips: true,
-            watch_folders: false,
+            watch_folders: true,
             pipeline_folders: false,
             notify_on_complete: true,
             mount_on_launch: false,
@@ -330,21 +333,21 @@ impl AppConfig {
 
 pub fn buffer_mb_for(transfers: i32) -> i32 {
     if transfers > 16 {
-        8
+        4
     } else {
         16
     }
 }
 
-/// Each in-flight Drive upload buffers one chunk. Keep transfers * chunk <= 2048 MiB.
+/// Each in-flight Drive upload keeps one chunk in memory. Together they stay under 1 GB.
 pub fn effective_chunk_mb(transfers: i32, requested_mb: i32) -> i32 {
-    let req = requested_mb.clamp(32, 256);
-    let mut chunk = 32;
+    let req = requested_mb.clamp(8, 256);
+    let mut chunk = 8;
     while chunk * 2 <= req {
         chunk *= 2;
     }
     let t = transfers.max(1) as i64;
-    while t * (chunk as i64) > 2048 && chunk > 32 {
+    while t * (chunk as i64) > 1024 && chunk > 8 {
         chunk /= 2;
     }
     chunk
@@ -362,7 +365,7 @@ pub fn normalize_order_by(value: &str) -> String {
 pub fn order_by_arg(value: &str) -> &'static str {
     match normalize_order_by(value).as_str() {
         "none" => "",
-        "mixed" => "--order-by size,mixed",
+        "mixed" => "--order-by size,mixed,50",
         "size,ascending" => "--order-by size,ascending",
         _ => "--order-by size,descending",
     }
@@ -455,23 +458,72 @@ pub fn canonical_exclude_rule(line: &str) -> String {
         .all(|(i, _)| matches!(t.as_bytes().get(i + 1), Some(b'[' | b']' | b'{' | b'}')));
     let slashed = t.replace('\\', "/");
     let t = if escapes_only { t } else { slashed.as_str() };
-    if t.eq_ignore_ascii_case("**/.venv/**") {
-        return "**/.venv*/**".into();
-    }
-    if t.starts_with("**/") {
-        return t.to_string();
-    }
+    // `**/x` only reaches x below a subfolder: rclone still copies the one at the top.
+    // A plain `x` is matched at every level, the top included.
+    let t = t.trim_start_matches("**/");
     let body = t.strip_suffix("/**").unwrap_or(t);
     match body.to_ascii_lowercase().as_str() {
-        "node_modules" => "**/node_modules/**".into(),
-        ".venv" => "**/.venv*/**".into(),
-        "venv" => "**/venv/**".into(),
-        ".git" => "**/.git/**".into(),
-        ".next" => "**/.next/**".into(),
-        "__pycache__" => "**/__pycache__/**".into(),
-        ".tmp.driveupload" => "**/.tmp.driveupload/**".into(),
+        ".venv" => ".venv*/**".into(),
+        "node_modules" | "venv" | ".git" | ".next" | "__pycache__" | ".tmp.driveupload" => format!("{body}/**"),
         _ => t.to_string(),
     }
+}
+
+/// Folders and files that tools make again by themselves.
+pub const CODE_CACHES: [&str; 30] = [
+    "node_modules/**", "bower_components/**", ".pnpm-store/**", ".yarn/cache/**", ".next/**", ".nuxt/**", ".svelte-kit/**",
+    ".angular/**", ".expo/**", ".vite/**", ".turbo/**", ".parcel-cache/**", ".cache/**", ".nyc_output/**", "coverage/**",
+    ".eslintcache", "*.tsbuildinfo", ".venv*/**", "venv/**", "__pycache__/**", "*.pyc", ".pytest_cache/**", ".mypy_cache/**",
+    ".ruff_cache/**", ".tox/**", ".gradle/**", ".dart_tool/**", ".terraform/**", "*.egg-info/**", ".git/**",
+];
+
+/// The rule for one folder picked on disk. It has to lie inside a copied folder.
+pub fn rule_for_folder(path: &str, folders: &[FolderMapping]) -> Result<String, String> {
+    let tidy = |s: &str| s.replace('\\', "/").trim_end_matches('/').to_string();
+    let path = tidy(path);
+    let inside = |root: &str| {
+        let head = path.get(..root.len())?;
+        let rest = path.get(root.len()..)?;
+        (head.to_lowercase() == root.to_lowercase() && (rest.is_empty() || rest.starts_with('/'))).then(|| rest.to_string())
+    };
+    match folders.iter().filter_map(|f| inside(&tidy(&f.local_path))).min_by_key(|r| r.len()) {
+        None => Err("That folder is not inside any folder being copied, so it is left out already.".into()),
+        Some(rest) if rest.is_empty() => Err("That is a whole copied folder. Switch it off in the list above.".into()),
+        Some(rest) => Ok(format!("{}/**", literal(&rest))),
+    }
+}
+
+/// The rule for a typed name: `dist` is every folder called dist, `*.log` a kind of file.
+pub fn rule_for_name(name: &str) -> String {
+    let name = name.trim().replace('\\', "/");
+    let bare = name.trim_end_matches("/**").trim_matches('/');
+    if bare.is_empty() {
+        String::new()
+    } else if bare.contains('*') {
+        bare.to_string()
+    } else if bare.contains('/') {
+        format!("/{}/**", literal(bare))
+    } else {
+        format!("{}/**", literal(bare))
+    }
+}
+
+/// Characters that mean something in a rule, marked as plain text.
+fn literal(name: &str) -> String {
+    name.chars().flat_map(|c| if "*?[]{}".contains(c) { vec!['\\', c] } else { vec![c] }).collect()
+}
+
+/// A rule in plain words: what to show, and what it covers.
+pub fn describe_rule(rule: &str) -> (String, &'static str) {
+    let folder = rule.strip_suffix("/**");
+    let shown = folder.unwrap_or(rule).trim_start_matches('/').replace('\\', "");
+    let covers = match (folder.is_some(), rule.starts_with('/')) {
+        (true, true) => "This one folder, counted from the top of a copied folder",
+        (true, false) => "Every folder with this name",
+        (false, true) => "This one file, counted from the top of a copied folder",
+        (false, false) => "Every file with this name",
+    };
+    (shown, covers)
 }
 
 pub fn normalize_exclude_text(text: &str) -> String {
@@ -489,18 +541,7 @@ pub fn normalize_exclude_text(text: &str) -> String {
             }
         }
     } else {
-        let defaults = [
-            "**/node_modules/**",
-            "**/.venv*/**",
-            "**/venv/**",
-            "**/.git/**",
-            "**/.next/**",
-            "**/__pycache__/**",
-            "**/.tmp.driveupload/**",
-            "Thumbs.db",
-            "desktop.ini",
-        ];
-        for d in defaults {
+        for d in CODE_CACHES.into_iter().chain([".tmp.driveupload/**", "Thumbs.db", "desktop.ini"]) {
             if seen.insert(d.to_ascii_lowercase()) {
                 lines.push(d.to_string());
             }
@@ -530,60 +571,51 @@ pub fn load_exclude_patterns(path: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Whether rclone would leave this path out. Folders are written with a slash at the end.
+/// Follows rclone: a rule starting with `/` counts from the top, any other from every level.
 pub fn is_excluded_rel(rel: &str, patterns: &[String]) -> bool {
-    if patterns.is_empty() {
-        return false;
-    }
     let path = rel.replace('\\', "/");
-    let path = path.trim().trim_matches('/');
+    let path = path.trim_start_matches('/');
     if path.is_empty() {
         return false;
     }
-    let segs: Vec<&str> = path.split('/').collect();
-    let file = *segs.last().unwrap_or(&"");
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(path.match_indices('/').map(|(i, _)| i + 1))
+        .filter(|i| *i < path.len())
+        .collect();
+    patterns.iter().any(|raw| match raw.strip_prefix('/') {
+        Some(top) => glob(top.as_bytes(), path.as_bytes()),
+        None => starts.iter().any(|i| glob(raw.as_bytes(), &path.as_bytes()[*i..])),
+    })
+}
 
-    for raw in patterns {
-        let mut pat = raw.trim().trim_start_matches('\u{feff}');
-        if pat.is_empty() || pat.starts_with('#') {
-            continue;
+/// rclone's file patterns, ignoring case as Windows does.
+fn glob(p: &[u8], s: &[u8]) -> bool {
+    let Some(&c) = p.first() else { return s.is_empty() };
+    let rest = &p[1..];
+    match c {
+        b'*' if rest.first() == Some(&b'*') => (0..=s.len()).any(|i| glob(&rest[1..], &s[i..])),
+        b'*' => {
+            let end = s.iter().position(|b| *b == b'/').unwrap_or(s.len());
+            (0..=end).any(|i| glob(rest, &s[i..]))
         }
-        if let Some(stripped) = pat.strip_prefix("**/") {
-            pat = stripped;
+        b'?' => s.first().is_some_and(|b| *b != b'/') && glob(rest, &s[1..]),
+        b'[' => {
+            let Some(end) = rest.iter().skip(1).position(|b| *b == b']').map(|i| i + 1) else { return false };
+            let Some(b) = s.first().map(u8::to_ascii_lowercase) else { return false };
+            let not = matches!(rest[0], b'^' | b'!');
+            let set = rest[not as usize..end].to_ascii_lowercase();
+            let mut hit = set.contains(&b) && !(b == b'-' && set.len() > 2);
+            hit |= set.windows(3).any(|w| w[1] == b'-' && (w[0]..=w[2]).contains(&b));
+            hit != not && glob(&rest[end + 1..], &s[1..])
         }
-        if let Some(dir_raw) = pat.strip_suffix("/**") {
-            let dir = dir_raw.trim_matches('/');
-            if dir.is_empty() {
-                continue;
-            }
-            if !dir.contains('/') {
-                let wild = dir.ends_with('*');
-                let prefix = dir.trim_end_matches('*');
-                for seg in &segs {
-                    if wild {
-                        if seg.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase()) {
-                            return true;
-                        }
-                    } else if seg.eq_ignore_ascii_case(dir) {
-                        return true;
-                    }
-                }
-            } else if path.eq_ignore_ascii_case(dir)
-                || path
-                    .to_ascii_lowercase()
-                    .starts_with(&format!("{}/", dir.to_ascii_lowercase()))
-            {
-                return true;
-            }
-        } else if pat.starts_with('*') && !pat.contains('/') {
-            let suf = &pat[1..];
-            if file.to_ascii_lowercase().ends_with(&suf.to_ascii_lowercase()) {
-                return true;
-            }
-        } else if !pat.contains('*') && !pat.contains('/') && file.eq_ignore_ascii_case(pat) {
-            return true;
+        b'{' => {
+            let Some(end) = rest.iter().position(|b| *b == b'}') else { return false };
+            rest[..end].split(|b| *b == b',').any(|alt| glob(&[alt, &rest[end + 1..]].concat(), s))
         }
+        b'\\' if !rest.is_empty() => s.first() == rest.first() && glob(&rest[1..], &s[1..]),
+        _ => s.first().is_some_and(|b| b.eq_ignore_ascii_case(&c)) && glob(rest, &s[1..]),
     }
-    false
 }
 
 /// Parses a Google Cloud OAuth credentials JSON file (`installed`, `web`, or flat object)
@@ -657,11 +689,11 @@ mod tests {
 
     #[test]
     fn test_effective_chunk_clamping() {
-        assert_eq!(effective_chunk_mb(8, 256), 256);
-        assert_eq!(effective_chunk_mb(16, 128), 128);
-        assert_eq!(effective_chunk_mb(24, 128), 64);
-        assert_eq!(effective_chunk_mb(48, 128), 32);
-        assert_eq!(effective_chunk_mb(64, 256), 32);
+        assert_eq!(effective_chunk_mb(8, 256), 128);
+        assert_eq!(effective_chunk_mb(16, 32), 32);
+        assert_eq!(effective_chunk_mb(24, 128), 32);
+        assert_eq!(effective_chunk_mb(48, 128), 16);
+        assert_eq!(effective_chunk_mb(64, 256), 16);
     }
 
     #[test]
@@ -670,11 +702,31 @@ mod tests {
             canonical_exclude_rule(r"\Video-Automation\storage\**"),
             "/Video-Automation/storage/**"
         );
-        assert_eq!(canonical_exclude_rule(r"node_modules\**"), "**/node_modules/**");
+        assert_eq!(canonical_exclude_rule(r"node_modules\**"), "node_modules/**");
+        assert_eq!(canonical_exclude_rule("**/dist/**"), "dist/**");
         assert_eq!(canonical_exclude_rule(r"notes \[old\].txt"), r"notes \[old\].txt");
         // The user's file held both spellings: one line is left.
         let text = normalize_exclude_text("\\Video-Automation\\storage\\**\n/Video-Automation/storage/**");
         assert_eq!(text, "/Video-Automation/storage/**\r\n");
+    }
+
+    #[test]
+    fn picked_and_typed_folders_become_rules() {
+        let folder = |p: &str| FolderMapping { enabled: true, local_path: p.into(), remote_path: "x".into(), archive_upload: false };
+        let copied = [folder(r"D:\Work"), folder(r"D:\Work2\")];
+        let rule = |p: &str| rule_for_folder(p, &copied);
+        assert_eq!(rule(r"d:\work\Site\old videos").unwrap(), "/Site/old videos/**");
+        assert_eq!(rule(r"D:\Work2\a [old]").unwrap(), r"/a \[old\]/**");
+        assert!(rule(r"D:\Work").is_err() && rule(r"D:\Workshop\a").is_err() && rule(r"C:\x").is_err());
+        assert_eq!(rule_for_name(" dist "), "dist/**");
+        assert_eq!(rule_for_name(r"site\old"), "/site/old/**");
+        assert_eq!(rule_for_name("*.log"), "*.log");
+        assert_eq!(rule_for_name(" / "), "");
+        // What is saved must survive tidying and leave out exactly that folder.
+        let kept = normalize_exclude_text(r"/a \[old\]/**");
+        let rules = [kept.trim().to_string()];
+        assert!(is_excluded_rel("a [old]/x.txt", &rules) && !is_excluded_rel("b/a [old]/x.txt", &rules) && !is_excluded_rel("a o/x.txt", &rules));
+        assert_eq!(describe_rule(&rules[0]).0, "a [old]");
     }
 
     #[test]
@@ -685,6 +737,18 @@ mod tests {
         assert_eq!(c.bwlimit_arg(), "22:00,2M 07:00,off");
         c.bwlimit_mb = 1;
         assert_eq!(c.bwlimit_arg(), "22:00,1M 07:00,1M");
+    }
+
+    #[test]
+    fn the_google_client_is_still_there_after_a_restart() {
+        let dir = std::env::temp_dir().join(format!("drivesync-client-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let cfg = AppConfig { remote: "mine".into(), client_id: "id".into(), client_secret: "secret".into(), use_custom_client: true, ..Default::default() };
+        cfg.save(&path).unwrap();
+        let back = AppConfig::load(&path);
+        assert_eq!((back.remote.as_str(), back.client_id.as_str(), back.client_secret.as_str(), back.use_custom_client), ("mine", "id", "secret", true));
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -701,8 +765,8 @@ mod tests {
     #[test]
     fn test_exclude_matching() {
         let pats = vec![
-            "**/node_modules/**".to_string(),
-            "**/.venv*/**".to_string(),
+            "node_modules/**".to_string(),
+            ".venv*/**".to_string(),
             "*.tmp".to_string(),
             "Thumbs.db".to_string(),
         ];
@@ -720,7 +784,7 @@ mod tests {
         cfg.sanitize();
         assert_eq!(cfg.remote, "gdrive2");
         assert_eq!(cfg.transfers, 48);
-        assert_eq!(cfg.chunk_size_mb, 32);
+        assert_eq!(cfg.chunk_size_mb, 16);
         assert_eq!(cfg.theme, "light");
         assert_eq!(cfg.folders.len(), 1);
         assert!((cfg.glass_opacity - 0.72).abs() < 0.001);

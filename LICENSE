@@ -1,0 +1,30 @@
+DriveSync Freeware License
+Copyright (c) 2026 DC27 (Dikshant Chitara). All rights reserved.
+
+1. You may use DriveSync free of charge, on any number of computers, for
+   personal or business work. You may make the copies needed to install it, run
+   it and back it up.
+
+2. Without written permission from DC27 you may not:
+   a. copy, publish, share, rent, sell or sublicense DriveSync or any part of
+      its source code, design, name or logo, except as allowed in point 1;
+   b. change it, or make other software out of it or out of parts of it;
+   c. remove or alter this notice, or present DriveSync as someone else's work.
+
+3. To give DriveSync to someone else, send them to the official page:
+   https://github.com/dikshantchitara/DriveSync
+
+4. The source code can be read there so that people can check what the program
+   does. Being able to read it gives no right beyond those listed here, except
+   those that GitHub's own terms give to users of GitHub.
+
+5. DriveSync works with software by other people, such as rclone, WinFsp, egui
+   and other Rust libraries. That software stays under its own licenses, and
+   nothing here limits the rights those licenses give you.
+
+6. This license ends if you break it. You must then stop using DriveSync and
+   delete your copies.
+
+7. DRIVESYNC IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND. AS FAR AS THE
+   LAW ALLOWS, DC27 IS NOT LIABLE FOR ANY DAMAGE OR LOSS OF DATA THAT COMES
+   FROM USING IT OR FROM NOT BEING ABLE TO USE IT.

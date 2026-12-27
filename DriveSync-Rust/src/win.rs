@@ -186,6 +186,21 @@ pub fn current_ram_mb() -> f64 {
     }
 }
 
+/// Hands memory this window is not using back to Windows, for when it goes to the tray.
+pub fn trim_memory() {
+    unsafe {
+        windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+/// Stops Windows going to sleep by itself. Holds until the same thread calls it again.
+pub fn keep_awake(on: bool) {
+    use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
+    unsafe {
+        SetThreadExecutionState(if on { ES_CONTINUOUS | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS });
+    }
+}
+
 pub fn rclone_processes_ram_and_pids() -> (f64, Vec<u32>) {
     let mut total_bytes: usize = 0;
     let mut pids = Vec::new();
@@ -488,6 +503,9 @@ pub fn resolve_rclone_path(paths: &AppPaths) -> String {
     if beside_base.exists() {
         return beside_base.to_string_lossy().into_owned();
     }
+    if let Some(own) = unpack_rclone(&paths.base_dir) {
+        return own;
+    }
     if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
         let winget = PathBuf::from(local_app)
             .join("Microsoft")
@@ -516,6 +534,35 @@ pub fn resolve_rclone_path(paths: &AppPaths) -> String {
     }
     let _ = MAX_PATH;
     "rclone.exe".into()
+}
+
+/// Takes out the rclone.exe that release builds carry. It gets its real name only once
+/// it is whole, so a cut-off first start does not leave half a program behind.
+fn unpack_rclone(base_dir: &Path) -> Option<String> {
+    const PACKED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rclone.exe.gz"));
+    if PACKED.is_empty() {
+        return None;
+    }
+    let (part, dest) = (base_dir.join("rclone.unpacking"), base_dir.join("rclone.exe"));
+    let mut out = File::create(&part).ok()?;
+    let whole = std::io::copy(&mut flate2::read::GzDecoder::new(PACKED), &mut out).is_ok() && out.sync_all().is_ok();
+    drop(out);
+    if !whole || fs::rename(&part, &dest).is_err() {
+        let _ = fs::remove_file(&part);
+        return None;
+    }
+    Some(dest.to_string_lossy().into_owned())
+}
+
+/// Installs WinFsp, the driver a Drive letter needs. Windows asks for permission.
+pub fn install_winfsp() -> bool {
+    Command::new("winget.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["install", "--id", "WinFsp.WinFsp", "--exact", "--silent"])
+        .args(["--accept-package-agreements", "--accept-source-agreements"])
+        .status()
+        .is_ok_and(|s| s.success())
+        && winfsp_installed()
 }
 
 fn find_file_recursive(dir: &Path, target: &str, depth: usize) -> Option<PathBuf> {

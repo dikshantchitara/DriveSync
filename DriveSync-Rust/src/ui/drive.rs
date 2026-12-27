@@ -36,7 +36,7 @@ impl DriveSyncApp {
             if m.running {
                 state_word(ui, p, icon::CHECK, &format!("On as {}:", m.letter), Tone::Arrived);
             } else if !m.winfsp_installed {
-                state_word(ui, p, icon::WARNING, "WinFsp is missing", Tone::Bad);
+                state_word(ui, p, icon::WARNING, "Needs a one-time setup", Tone::Bad);
             }
         });
         note(ui, p, "Anything you paste into this disk is uploaded to Drive in the background.");
@@ -94,8 +94,22 @@ impl DriveSyncApp {
                     }
                 }
             });
-            if !m.winfsp_installed && button(ui, p, Btn::Plain, icon::DOWNLOAD, "Get WinFsp").clicked() {
-                open_shell("https://winfsp.dev/rel/");
+            if !m.winfsp_installed && button(ui, p, Btn::Plain, icon::DOWNLOAD, "Set up")
+                .on_hover_text("Installs WinFsp, the free driver that lets Windows show Drive as a disk")
+                .clicked()
+            {
+                self.toast("Setting up the disk driver", "Windows will ask for permission.", ToastKind::Info);
+                let st = self.state.clone();
+                thread::spawn(move || {
+                    let done = crate::win::install_winfsp();
+                    let mut s = st.lock().unwrap();
+                    if done {
+                        s.push_toast("Ready", "You can turn the drive letter on now.", ToastKind::Ok);
+                    } else {
+                        s.push_toast("Not installed", "The download page is open instead. Run the installer from there.", ToastKind::Bad);
+                        open_shell("https://winfsp.dev/rel/");
+                    }
+                });
             }
             let clear = format!("Clear cache ({})", format_bytes_short(m.cache_bytes as f64));
             if m.cache_bytes > 0 && button(ui, p, Btn::Plain, icon::TRASH, &clear).clicked() {

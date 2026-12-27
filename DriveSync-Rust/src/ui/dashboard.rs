@@ -26,6 +26,8 @@ struct View {
     failed: Vec<String>,
     retry: crate::state::RetryState,
     mount: MountState,
+    /// Edited files being sent, waiting, and sent since the app opened.
+    edits: (usize, usize, usize),
 }
 
 impl View {
@@ -40,12 +42,14 @@ impl View {
                 failed.push(f.clone());
             }
         }
+        // The next folder is copied early, beside the current one.
+        let early = if s.side_rclone_pid.is_some() { s.side_folder_key.clone() } else { String::new() };
         let folders = s
             .config
             .folders
             .iter()
             .map(|f| {
-                let (lane, text) = lane_of(f, &sync, &s.checkpoint, &failed);
+                let (lane, text) = lane_of(f, &sync, &s.checkpoint, &failed, &early);
                 (f.clone(), lane, text)
             })
             .collect();
@@ -58,12 +62,13 @@ impl View {
             failed,
             retry: s.retry.clone(),
             mount: s.mount.clone(),
+            edits: (s.changes.sending, s.changes.waiting(), s.changes.sent.len()),
             sync,
         }
     }
 }
 
-fn lane_of(f: &FolderMapping, sync: &SyncStatus, cp: &SyncCheckpoint, failed: &[String]) -> (Lane, String) {
+fn lane_of(f: &FolderMapping, sync: &SyncStatus, cp: &SyncCheckpoint, failed: &[String], early: &str) -> (Lane, String) {
     if !f.enabled {
         return (Lane::Off, "Switched off".into());
     }
@@ -82,6 +87,9 @@ fn lane_of(f: &FolderMapping, sync: &SyncStatus, cp: &SyncCheckpoint, failed: &[
             "Comparing with Drive".into()
         };
         return (Lane::Moving(sent), text);
+    }
+    if sync.running && early.eq_ignore_ascii_case(&f.key()) && !cp.done_contains(early) {
+        return (Lane::Moving(0.0), "Being copied".into());
     }
     let prefix = format!("{}|", f.local_path).to_ascii_lowercase();
     let lost = failed.iter().filter(|k| k.to_ascii_lowercase().starts_with(&prefix)).count();
@@ -122,7 +130,7 @@ impl DriveSyncApp {
         panel(ui, p, |ui| self.draw_crossing(ui, p, &v));
         if v.sync.running || v.sync.elapsed_time > 0.0 {
             ui.add_space(8.0);
-            self.draw_figures(ui, p, &v.sync);
+            theme::arrive(ui, |ui| self.draw_figures(ui, p, &v.sync));
         }
 
         if !v.mount.pending.is_empty() {
@@ -142,7 +150,7 @@ impl DriveSyncApp {
             });
         }
         ui.add_space(8.0);
-        panel(ui, p, |ui| self.draw_activity(ui, p, &v.sync));
+        panel(ui, p, |ui| self.draw_activity(ui, p, &v.sync, v.edits.2));
     }
 
     fn draw_crossing(&mut self, ui: &mut egui::Ui, p: &Palette, v: &View) {
@@ -203,9 +211,26 @@ impl DriveSyncApp {
                     }
                 });
             });
-            if matches!(lane, Lane::Moving(_)) {
+            if v.sync.current_local.eq_ignore_ascii_case(&f.local_path) && matches!(lane, Lane::Moving(_)) {
                 self.draw_files(ui, p, &v.sync);
             }
+        }
+        if !v.sync.running {
+            self.threads.clear();
+        }
+        let (sending, waiting, _) = v.edits;
+        let open = ui.ctx().animate_bool_with_time(Id::new("edits"), sending + waiting > 0, ui.style().animation_time);
+        if open > 0.0 {
+            let text = match (sending, waiting) {
+                (0, 0) => "Edited files are on Drive".into(),
+                (0, n) => format!("{} waiting for a quiet moment", theme::count(n, "edited file")),
+                (n, _) => format!("Replacing {} on Drive", theme::count(n, "edited file")),
+            };
+            ui.add_space(8.0 * open);
+            ui.scope(|ui| {
+                ui.multiply_opacity(open);
+                ui.horizontal(|ui| theme::state_word(ui, p, icon::UPLOAD, &text, if sending + waiting > 0 { Tone::Moving } else { Tone::Arrived }));
+            });
         }
     }
 
@@ -214,11 +239,16 @@ impl DriveSyncApp {
         ui.spacing_mut().item_spacing.y = 2.0;
         let all = s.transferring.len();
         let shown = if self.show_all_files { all } else { all.min(FILES_SHOWN) };
-        for t in &s.transferring[..shown] {
-            let done = if t.size > 0 { t.bytes as f32 / t.size as f32 } else { t.percentage as f32 / 100.0 };
-            let detail = format!("{} of {}", format_bytes_short(t.bytes as f64), format_bytes_short(t.size as f64));
-            file_thread(ui, p, Id::new(("file", &t.name)), &t.name, Some(done), &detail);
-        }
+        let now: Vec<_> = s
+            .transferring
+            .iter()
+            .map(|t| {
+                let done = if t.size > 0 { t.bytes as f32 / t.size as f32 } else { t.percentage as f32 / 100.0 };
+                let detail = format!("{} of {}", format_bytes_short(t.bytes as f64), format_bytes_short(t.size as f64));
+                (t.name.clone(), done.clamp(0.0, 1.0), detail)
+            })
+            .collect();
+        theme::threads(ui, p, &mut self.threads, &now, shown);
         if all > FILES_SHOWN {
             let text = if self.show_all_files { "Show fewer files".to_string() } else { format!("Show {} more files on the way", all - shown) };
             if ui.link(RichText::new(text).font(body(13.0)).color(p.moving)).clicked() {
@@ -235,10 +265,12 @@ impl DriveSyncApp {
 
     fn draw_figures(&self, ui: &mut egui::Ui, p: &Palette, s: &SyncStatus) {
         let time = if s.elapsed_time > 0.0 { format_eta(Some(s.elapsed_time)) } else { "0s".into() };
+        // Counts run up to their new value instead of jumping to it.
+        let run = |name: &str, n: i64| theme::drift(ui.ctx(), Id::new(("figure", name)), n as f32).round() as i64;
         let cells = [
-            (format_bytes_short(s.bytes as f64), "sent in this run", Tone::Plain),
-            (s.transfers.to_string(), "files uploaded", Tone::Plain),
-            (s.checks.to_string(), "already on Drive", Tone::Plain),
+            (format_bytes_short(run("bytes", s.bytes) as f64), "sent in this run", Tone::Plain),
+            (run("sent", s.transfers).to_string(), "files uploaded", Tone::Plain),
+            (run("there", s.checks).to_string(), "already on Drive", Tone::Plain),
             (s.errors.to_string(), "did not upload", if s.errors > 0 { Tone::Bad } else { Tone::Plain }),
             (time, "time taken", Tone::Plain),
         ];
@@ -289,15 +321,16 @@ impl DriveSyncApp {
         });
     }
 
-    fn draw_activity(&mut self, ui: &mut egui::Ui, p: &Palette, s: &SyncStatus) {
+    fn draw_activity(&mut self, ui: &mut egui::Ui, p: &Palette, s: &SyncStatus, edits: usize) {
         theme::title_row(ui, p, "Activity", |ui| {
             theme::search(ui, &mut self.activity_query, "Find a file", 180.0);
+            let edited = format!("Edits {edits}");
             let (up, skip) = (format!("Uploaded {}", s.uploaded_listed), format!("Already there {}", s.skipped_listed));
             theme::segments(
                 ui,
                 p,
                 "activity",
-                &[(ActivityTab::History, "Runs"), (ActivityTab::Uploaded, &up), (ActivityTab::Skipped, &skip)],
+                &[(ActivityTab::History, "Runs"), (ActivityTab::Edits, &edited), (ActivityTab::Uploaded, &up), (ActivityTab::Skipped, &skip)],
                 &mut self.activity_tab,
             );
         });
@@ -316,6 +349,7 @@ impl DriveSyncApp {
                     .filter(|h| hit(&h.text) || hit(&h.at))
                     .map(|h| (h.kind == "completed" && h.errors == 0, h.at.clone(), h.text.clone()))
                     .collect(),
+                ActivityTab::Edits => s.changes.sent.iter().rev().filter(|(_, t)| hit(t)).map(|(at, t)| (true, at.clone(), t.clone())).collect(),
                 ActivityTab::Uploaded => names(&s.sync.uploaded_files),
                 ActivityTab::Skipped => names(&s.sync.skipped_files),
             }
@@ -327,6 +361,7 @@ impl DriveSyncApp {
                 match self.activity_tab {
                     _ if !q.is_empty() => "Nothing matches that.",
                     ActivityTab::History => "Each finished or paused copy is listed here.",
+                    ActivityTab::Edits => "Files you edit replace the copy on Drive by themselves, and are listed here.",
                     ActivityTab::Uploaded => "Files appear here as they reach Drive.",
                     ActivityTab::Skipped => "Files that Drive already has appear here while copying runs.",
                 },
@@ -371,6 +406,8 @@ pub(super) fn status_line(s: &SharedState) -> (&'static str, String) {
         "Sending to Google Drive"
     } else if y.running {
         "Comparing with Google Drive"
+    } else if s.changes.sending > 0 {
+        "Sending what you edited"
     } else if !stopped_why(s).is_empty() {
         "Copying stopped"
     } else if paused {
@@ -389,6 +426,8 @@ pub(super) fn status_line(s: &SharedState) -> (&'static str, String) {
             _ => String::new(),
         };
         format!("Folder {} of {total}.{left}", (y.folder_index + 1).min(total))
+    } else if s.changes.sending > 0 {
+        format!("{} going to Drive on their own, without a full copy.", theme::count(s.changes.sending, "file"))
     } else if paused {
         "Finished folders stay finished. Press Resume to carry on.".into()
     } else if y.summary_ready && !y.summary_text.is_empty() {

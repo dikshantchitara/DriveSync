@@ -2,7 +2,7 @@
 //! Google Drive, so colour says where a file is: plum is the night it runs in,
 //! marigold is on the move, sea-glass has arrived. Bahnschrift, the road-sign face
 //! Windows ships, carries headings and figures. All colours live in `Palette`.
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use crate::config::format_bytes_short;
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
@@ -211,6 +211,7 @@ pub mod icon {
     pub const TRASH: &str = "\u{E74D}";
     pub const UP: &str = "\u{E70E}";
     pub const DOWN: &str = "\u{E70D}";
+    pub const CLOSE: &str = "\u{E711}";
     pub const ADD: &str = "\u{E710}";
     pub const COPY: &str = "\u{E8C8}";
     pub const SAVE: &str = "\u{E74E}";
@@ -279,9 +280,44 @@ pub fn drift(ctx: &egui::Context, id: Id, target: f32) -> f32 {
     ease_to(ctx, id, target, ctx.input(|i| i.unstable_dt), Duration::from_millis(50))
 }
 
+/// A highlight moving between two places: the edge in front goes first and the one
+/// behind catches up, so it stretches on the way.
+pub fn stretch(ctx: &egui::Context, id: Id, a: f32, b: f32) -> (f32, f32) {
+    let ahead = ctx.data(|d| d.get_temp::<f32>(id.with("a"))).is_some_and(|now| a > now);
+    let (slow, fast) = (11.0, 24.0);
+    let dt = ctx.input(|i| i.stable_dt);
+    let (ra, rb) = if ahead { (slow, fast) } else { (fast, slow) };
+    (ease_at(ctx, id.with("a"), a, dt, Duration::ZERO, ra), ease_at(ctx, id.with("b"), b, dt, Duration::ZERO, rb))
+}
+
+/// Eases out a touch past the end and comes back.
+pub fn settle(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0) - 1.0;
+    1.0 + 2.2 * u.powi(3) + 1.2 * u.powi(2)
+}
+
+/// Starts the count of panels, so each can arrive a moment after the one above it.
+pub fn start_page(ctx: &egui::Context, since: f32, distance: f32) {
+    ctx.data_mut(|d| d.insert_temp(Id::new("page"), (since, distance, 0u32)));
+}
+
+/// Brings one block of the page into place, in its turn.
+pub fn arrive<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let (since, distance, turn) = ui.data_mut(|d| {
+        let page = d.get_temp_mut_or(Id::new("page"), (f32::INFINITY, 0.0_f32, 0u32));
+        page.2 += 1;
+        *page
+    });
+    rise(ui, ((since - (turn - 1).min(6) as f32 * 0.045) / 0.3).clamp(0.0, 1.0), distance, add)
+}
+
 fn ease_to(ctx: &egui::Context, id: Id, target: f32, dt: f32, next: Duration) -> f32 {
+    ease_at(ctx, id, target, dt, next, 14.0)
+}
+
+fn ease_at(ctx: &egui::Context, id: Id, target: f32, dt: f32, next: Duration, rate: f32) -> f32 {
     let from = ctx.data(|d| d.get_temp::<f32>(id)).unwrap_or(target);
-    let mut now = from + (target - from) * (1.0 - (-dt.min(0.05) * 14.0).exp());
+    let mut now = from + (target - from) * (1.0 - (-dt.min(0.05) * rate).exp());
     let close = (target.abs() * 0.002).max(0.0005);
     if ctx.style().animation_time <= 0.0 || (target - now).abs() <= close {
         now = target;
@@ -321,6 +357,10 @@ fn focus_ring(ui: &Ui, p: &Palette, r: &Response, round: f32) {
 
 /// The one raised surface. Panels are never put inside panels.
 pub fn panel<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
+    arrive(ui, |ui| panel_frame(ui, p, add))
+}
+
+fn panel_frame<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::none()
         .fill(p.panel)
         .rounding(Rounding::same(14.0))
@@ -342,8 +382,13 @@ pub fn pair<A>(ui: &mut Ui, p: &Palette, app: &mut A, id: &str, left: impl FnOnc
         panel(ui, p, |ui| right(app, ui));
         return;
     }
-    let w = (full - GAP) / 2.0;
     let id = Id::new(("pair", id));
+    arrive(ui, |ui| side_by_side(ui, p, app, id, GAP, left, right));
+}
+
+fn side_by_side<A>(ui: &mut Ui, p: &Palette, app: &mut A, id: Id, gap: f32, left: impl FnOnce(&mut A, &mut Ui), right: impl FnOnce(&mut A, &mut Ui)) {
+    let full = ui.available_width();
+    let w = (full - gap) / 2.0;
     let last = ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(0.0);
     let top = ui.cursor().min;
     let mut tallest = 0.0_f32;
@@ -358,7 +403,7 @@ pub fn pair<A>(ui: &mut Ui, p: &Palette, app: &mut A, id: &str, left: impl FnOnc
     };
     let (mut left, mut right) = (Some(left), Some(right));
     side(ui, top.x, &mut |ui| left.take().unwrap()(app, ui));
-    side(ui, top.x + w + GAP, &mut |ui| right.take().unwrap()(app, ui));
+    side(ui, top.x + w + gap, &mut |ui| right.take().unwrap()(app, ui));
     if (tallest - last).abs() > 0.5 {
         ui.data_mut(|d| d.insert_temp(id, tallest));
         ui.ctx().request_repaint();
@@ -389,7 +434,7 @@ impl Tone {
 pub fn notice(ui: &mut Ui, p: &Palette, tone: Tone, title: &str, detail: &str, actions: impl FnOnce(&mut Ui)) {
     let ink = tone.ink(p);
     let icon = if tone == Tone::Arrived { icon::CHECK } else if tone == Tone::Plain { icon::INFO } else { icon::WARNING };
-    Frame::none()
+    arrive(ui, |ui| Frame::none()
         .fill(mix(p.panel, ink, 0.12))
         .rounding(Rounding::same(14.0))
         .inner_margin(Margin::symmetric(20.0, 14.0))
@@ -408,7 +453,7 @@ pub fn notice(ui: &mut Ui, p: &Palette, tone: Tone, title: &str, detail: &str, a
                     });
                 });
             });
-        });
+        }));
 }
 
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -460,7 +505,8 @@ pub fn button(ui: &mut Ui, p: &Palette, kind: Btn, icon: &str, text: &str) -> Re
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), text));
     if ui.is_rect_visible(rect) {
-        let r = if resp.is_pointer_button_down_on() { rect.shrink(1.0) } else { rect };
+        let press = ui.ctx().animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), ui.style().animation_time * 0.6);
+        let r = rect.shrink(ease_out(press) * 2.0);
         ui.painter().rect_filled(r, Rounding::same(9.0), mix(base, over, hover_t(ui, &resp)));
         if !icon.is_empty() {
             ui.painter().text(Pos2::new(rect.min.x + 14.0, rect.center().y), Align2::LEFT_CENTER, icon, icon_font(15.0), fg);
@@ -470,6 +516,23 @@ pub fn button(ui: &mut Ui, p: &Palette, kind: Btn, icon: &str, text: &str) -> Re
         focus_ring(ui, p, &resp, 9.0);
     }
     resp
+}
+
+/// A named thing with a cross to take it away. True when the cross is pressed.
+pub fn tag(ui: &mut Ui, p: &Palette, text: &str, tip: &str, remove: &str) -> bool {
+    let label = clipped(ui, text, body(14.0), p.ink, 300.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(label.size().x + 50.0, 36.0), Sense::hover());
+    ui.painter().rect_filled(rect, Rounding::same(9.0), p.raise);
+    ui.painter().galley(Pos2::new(rect.min.x + 14.0, rect.center().y - label.size().y / 2.0), label, p.ink);
+    let cross = Rect::from_min_max(Pos2::new(rect.max.x - 34.0, rect.min.y), rect.max);
+    let hit = ui.interact(cross, resp.id.with("cross"), Sense::click());
+    hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), remove));
+    let t = hover_t(ui, &hit);
+    ui.painter().rect_filled(cross.shrink(4.0), Rounding::same(6.0), p.bad.gamma_multiply(t * 0.25));
+    ui.painter().text(cross.center(), Align2::CENTER_CENTER, icon::CLOSE, icon_font(10.0), mix(p.ink_2, p.ink, t));
+    focus_ring(ui, p, &hit, 6.0);
+    resp.on_hover_text(tip);
+    hit.on_hover_text(remove).clicked()
 }
 
 /// Icon-only button; the label is its tooltip and accessible name.
@@ -495,9 +558,9 @@ pub fn segments<T: PartialEq + Copy>(ui: &mut Ui, p: &Palette, id: &str, options
     let picked = options.iter().position(|(v, _)| v == value).unwrap_or(0);
     let base = Id::new(("segments", id));
     let offset: f32 = widths[..picked].iter().sum();
-    let x = rect.min.x + 3.0 + glide(ui.ctx(), base.with("x"), offset);
-    let w = glide(ui.ctx(), base.with("w"), widths[picked]);
-    let thumb = Rect::from_min_size(Pos2::new(x, rect.min.y + 3.0), vec2(w, 32.0));
+    let (a, b) = stretch(ui.ctx(), base, offset, offset + widths[picked]);
+    let at = rect.min + Vec2::splat(3.0);
+    let thumb = Rect::from_min_max(at + vec2(a, 0.0), at + vec2(b, 32.0));
     ui.painter().rect_filled(thumb, Rounding::same(8.0), p.raise);
     let mut changed = false;
     let mut left = rect.min.x + 3.0;
@@ -529,7 +592,10 @@ pub fn switch(ui: &mut Ui, p: &Palette, on: &mut bool, label: &str) -> Response 
     let track = Rect::from_center_size(rect.center(), vec2(42.0, 24.0));
     ui.painter().rect(track, Rounding::same(12.0), mix(p.ground, p.go, t), Stroke::new(1.5_f32, mix(p.edge, p.go, t)));
     let x = egui::lerp(track.min.x + 12.0..=track.max.x - 12.0, t);
-    ui.painter().circle_filled(Pos2::new(x, track.center().y), 7.5, mix(p.ink_2, p.go_ink, t));
+    // The knob is widest half way across, as if it were pulled.
+    let wide = 15.0 + 7.0 * (t * std::f32::consts::PI).sin();
+    let knob = Rect::from_center_size(Pos2::new(x, track.center().y), vec2(wide, 15.0));
+    ui.painter().rect_filled(knob, Rounding::same(7.5), mix(p.ink_2, p.go_ink, t));
     focus_ring(ui, p, &resp, 12.0);
     resp
 }
@@ -706,6 +772,9 @@ fn track(ui: &Ui, p: &Palette, id: Id, x0: f32, x1: f32, y: f32, lane: Lane, flo
             painter.extend(Shape::dashed_line(&[at(a), at(b)], Stroke::new(2.0_f32, c), 3.0, 8.0));
         }
     };
+    // One ring spreads when a folder arrives. The first frame never animates, so folders
+    // that were finished before the window opened stay calm.
+    let landed = ui.ctx().animate_bool_with_time(id.with("landed"), lane == Lane::Arrived, ui.style().animation_time * 6.0);
     match lane {
         Lane::Off => {}
         Lane::Waiting => dashes(x0, end, p.edge),
@@ -720,8 +789,12 @@ fn track(ui: &Ui, p: &Palette, id: Id, x0: f32, x1: f32, y: f32, lane: Lane, flo
             painter.text(at(end), Align2::CENTER_CENTER, "!", display(13.0), p.panel);
         }
         Lane::Arrived => {
-            painter.line_segment([at(x0), at(end)], Stroke::new(3.0_f32, p.arrived));
-            painter.circle_filled(at(end), 9.0, p.arrived);
+            painter.line_segment([at(x0), at(end)], Stroke::new(3.0_f32, mix(p.moving, p.arrived, landed * 2.0)));
+            if landed < 1.0 {
+                let ring = Stroke::new(2.5_f32, p.arrived.gamma_multiply(1.0 - landed));
+                painter.circle_stroke(at(end), 9.0 + 18.0 * ease_out(landed), ring);
+            }
+            painter.circle_filled(at(end), 9.0 * settle(landed * 2.0), p.arrived);
             painter.text(at(end), Align2::CENTER_CENTER, icon::CHECK, icon_font(10.0), p.panel);
         }
         Lane::Moving(f) => {
@@ -748,23 +821,92 @@ fn arrows(painter: &Painter, a: f32, b: f32, y: f32, flow: f32, color: Color32) 
     }
 }
 
+/// A file on its way that is kept on screen while it comes in and while it leaves.
+pub struct Thread {
+    pub name: String,
+    since: Instant,
+    shown: f32,
+    done: f32,
+    detail: String,
+    gone: Option<Instant>,
+}
+
+/// Rows for the files moving now. A file that reached Drive turns green, then folds away.
+pub fn threads(ui: &mut Ui, p: &Palette, rows: &mut Vec<Thread>, now: &[(String, f32, String)], room: usize) {
+    const IN: f32 = 0.22;
+    const OUT: f32 = 0.75;
+    let still = ui.style().animation_time <= 0.0;
+    for row in rows.iter_mut() {
+        match now.iter().find(|(n, ..)| *n == row.name) {
+            Some((_, done, detail)) => {
+                (row.done, row.gone) = (*done, None);
+                row.detail.clone_from(detail);
+            }
+            None => {
+                row.gone.get_or_insert_with(Instant::now);
+            }
+        }
+    }
+    rows.retain(|r| r.gone.map_or(true, |t| !still && t.elapsed().as_secs_f32() < OUT));
+    for (name, done, detail) in now {
+        if rows.iter().filter(|r| r.gone.is_none()).count() >= room {
+            break;
+        }
+        if !rows.iter().any(|r| r.name == *name) {
+            rows.push(Thread { name: name.clone(), since: Instant::now(), shown: *done, done: *done, detail: detail.clone(), gone: None });
+        }
+    }
+    // Fewer rows asked for: the last ones fold away.
+    let mut live = 0;
+    for row in rows.iter_mut().filter(|r| r.gone.is_none()) {
+        live += 1;
+        if live > room {
+            row.gone = Some(Instant::now());
+        }
+    }
+    let dt = ui.input(|i| i.unstable_dt).min(0.05);
+    let mut moving = false;
+    for row in rows.iter_mut() {
+        let left = row.gone.map(|t| t.elapsed().as_secs_f32());
+        let target = if left.is_some() { 1.0 } else { row.done };
+        row.shown = if still { target } else { row.shown + (target - row.shown) * (1.0 - (-dt * 12.0).exp()) };
+        let enter = if still { 1.0 } else { ease_out(row.since.elapsed().as_secs_f32() / IN) };
+        let fold = left.map_or(1.0, |t| 1.0 - ease_out((t - OUT + IN) / IN));
+        moving |= enter < 1.0 || left.is_some() || (target - row.shown).abs() > 0.002;
+        let arrived = left.map_or(0.0, |t| ease_out(t / 0.2));
+        thread_row(ui, p, &row.name, Some(row.shown), if left.is_some() { "On Drive" } else { &row.detail }, enter * fold, arrived);
+    }
+    if moving {
+        ui.ctx().request_repaint_after(Duration::from_millis(50));
+    }
+}
+
 /// One file on its way, drawn on the same banks as the folder lanes.
 pub fn file_thread(ui: &mut Ui, p: &Palette, id: Id, name: &str, fraction: Option<f32>, detail: &str) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+    let share = fraction.map(|f| drift(ui.ctx(), id, f.clamp(0.0, 1.0)));
+    thread_row(ui, p, name, share, detail, 1.0, 0.0);
+}
+
+fn thread_row(ui: &mut Ui, p: &Palette, name: &str, share: Option<f32>, detail: &str, open: f32, arrived: f32) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0 * open), Sense::hover());
     let (l, r) = banks(rect.width() - LANE_ACTIONS);
     let y = rect.center().y;
-    let label = clipped(ui, name, body(13.0), p.ink_2, l);
+    let ink = p.ink_2.gamma_multiply(open);
+    let color = mix(p.moving, p.arrived, arrived);
+    let label = clipped(ui, name, body(13.0), ink, l);
     let label_y = y - label.size().y / 2.0;
-    ui.painter().galley(Pos2::new(rect.min.x, label_y), label, p.ink_2);
+    ui.painter().galley(Pos2::new(rect.min.x, label_y), label, ink);
     let right = rect.max.x - LANE_ACTIONS - r;
-    let info = clipped(ui, detail, body(13.0), p.ink_2, r + LANE_ACTIONS);
-    ui.painter().galley(Pos2::new(right, label_y), info, p.ink_2);
+    let tint = if arrived > 0.0 { color.gamma_multiply(open) } else { ink };
+    let info = clipped(ui, detail, body(13.0), tint, r + LANE_ACTIONS);
+    ui.painter().galley(Pos2::new(right, label_y), info, tint);
     let (x0, x1) = (rect.min.x + l + 18.0, right - 22.0);
-    ui.painter().line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], Stroke::new(2.0_f32, p.line));
-    if let Some(f) = fraction {
-        let head = egui::lerp(x0..=x1, drift(ui.ctx(), id, f.clamp(0.0, 1.0)));
-        ui.painter().line_segment([Pos2::new(x0, y), Pos2::new(head, y)], Stroke::new(2.0_f32, p.moving));
-        ui.painter().circle_filled(Pos2::new(head, y), 4.0, p.moving);
+    ui.painter().line_segment([Pos2::new(x0, y), Pos2::new(x1, y)], Stroke::new(2.0_f32, p.line.gamma_multiply(open)));
+    if let Some(f) = share {
+        let head = egui::lerp(x0..=x1, f);
+        let c = color.gamma_multiply(open);
+        ui.painter().line_segment([Pos2::new(x0, y), Pos2::new(head, y)], Stroke::new(2.0_f32, c));
+        ui.painter().circle_filled(Pos2::new(head, y), 4.0 + 2.0 * (arrived * std::f32::consts::PI).sin(), c);
     }
     resp.on_hover_text(name);
 }
@@ -793,8 +935,20 @@ pub fn speed_chart(ui: &mut Ui, p: &Palette, history: &[f64], height: f32) {
             Pos2::new(plot.min.x + i as f32 * step, egui::lerp(plot.max.y..=plot.min.y + 6.0, f))
         })
         .collect();
+    // Rounded between samples, and the newest one eases in instead of jumping.
+    let newest = drift(ui.ctx(), Id::new("chart_last"), pts[pts.len() - 1].y);
+    let mut curve = Vec::with_capacity(pts.len() * 4);
+    let steps = if step > 5.0 { 4 } else { 1 };
+    for (i, pair) in pts.windows(2).enumerate() {
+        let to = if i + 2 == pts.len() { newest } else { pair[1].y };
+        for k in 0..steps {
+            let f = k as f32 / steps as f32;
+            curve.push(Pos2::new(pair[0].x + step * f, egui::lerp(pair[0].y..=to, f * f * (3.0 - 2.0 * f))));
+        }
+    }
+    curve.push(Pos2::new(plot.max.x, newest));
     let mut mesh = Mesh::default();
-    for (i, pt) in pts.iter().enumerate() {
+    for (i, pt) in curve.iter().enumerate() {
         mesh.colored_vertex(*pt, p.moving.gamma_multiply(0.30));
         mesh.colored_vertex(Pos2::new(pt.x, plot.max.y), p.moving.gamma_multiply(0.02));
         if i > 0 {
@@ -804,11 +958,12 @@ pub fn speed_chart(ui: &mut Ui, p: &Palette, history: &[f64], height: f32) {
         }
     }
     painter.add(Shape::mesh(mesh));
-    painter.add(Shape::line(pts.clone(), Stroke::new(2.0_f32, p.moving)));
+    painter.add(Shape::line(curve, Stroke::new(2.0_f32, p.moving)));
     let picked = resp.hover_pos().map(|h| (((h.x - plot.min.x) / step).round().max(0.0) as usize).min(pts.len() - 1));
     if let Some(i) = picked {
         painter.line_segment([Pos2::new(pts[i].x, plot.min.y), Pos2::new(pts[i].x, plot.max.y)], Stroke::new(1.0_f32, p.edge));
         resp.on_hover_text_at_pointer(format!("{}/s", format_bytes_short(history[i])));
     }
-    painter.circle_filled(pts[picked.unwrap_or(pts.len() - 1)], 4.5, p.moving);
+    let mark = picked.map_or(Pos2::new(plot.max.x, newest), |i| pts[i]);
+    painter.circle_filled(mark, 4.5, p.moving);
 }

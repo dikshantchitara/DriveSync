@@ -25,20 +25,34 @@ DriveSync copies folders from a Windows laptop to Google Drive, one way. It is a
    - A lost connection is waited out, however long it takes. A setting `rclone` rejects stops the copy once and names the cause. A few files that fail do not hold up the other folders; **Retry failed** sends them again.
 
 4. **Developer & cache folders bloat cloud storage**
-   - Uses [`exclude.txt`](exclude.txt) rules (`**/node_modules/**`, `**/.venv*/**`, `**/.git/**`, etc.), quick preset chips, and a pre-upload **Preview** scan showing file counts, largest subfolders, and busiest subfolders.
+   - Uses [`exclude.txt`](exclude.txt) rules (`node_modules/**`, `.venv*/**`, `.git/**`, etc.), matched at every depth and whatever the capitals, one tick for all code caches, and a pre-upload **Preview** scan showing file counts, largest subfolders, and busiest subfolders.
 
-5. **Files pasted into the drive letter seemed stuck**
+5. **An edited file stayed old on Drive until the next full copy**
+   - With **Send changes as they happen**, a saved file replaces its copy on Drive a few seconds later. Contents are compared, so an edit that keeps the size and date still counts. Edits made while DriveSync was closed are found at the next start.
+
+6. **Files pasted into the drive letter seemed stuck**
    - Every file still on its way from the drive letter is listed with its progress. DriveSync asks before turning the letter off while files are unsent, and closing the app leaves those uploads running.
+
+---
+
+## Sharing it
+
+`DriveSync.exe` is the only file needed. It carries `rclone` and unpacks it at the first start, and it holds no account, client or setting of the person who built it. Its files go to `%LOCALAPPDATA%\DriveSync`.
+
+- **Signing in:** each person makes their own Google client once. The **Account** page shows the steps. `rclone`'s public client stops working during 2026, so it cannot be used instead.
+- **Drive letter (optional):** needs the WinFsp driver. **Set up** on that page installs it. Copying works without it.
+- Windows may warn about an unknown publisher, because the file is not code-signed: **More info**, then **Run anyway**.
 
 ---
 
 ## The app
 
 - **Dashboard**: one lane per folder, from this laptop to Google Drive, with the files on the way, the speed, and past runs.
-- **Folders**: choose, order and zip folders, and edit the exclude rules. Rules are checked with `rclone` before they are saved.
+- **Folders**: choose, order and zip folders, and choose what to leave out by picking a folder or typing its name. Everything is checked with `rclone` before it is saved.
 - **Drive letter**: show Google Drive as a disk (needs WinFsp), browse Drive, and bring a folder back.
 - **Only on Drive**: files Drive has and the laptop does not. Restore them or move them to the Drive trash.
 - **Logs**, **Account** and **Settings**.
+- The laptop is kept awake while files are on their way (can be switched off).
 - `Ctrl+K` finds any page or action. There is a night and a day look. Motion follows the Windows animation setting.
 
 ### Command-Line Flags
@@ -55,7 +69,7 @@ DriveSync copies folders from a Windows laptop to Google Drive, one way. It is a
 ### Prerequisites
 - **Rust** (`stable-x86_64-pc-windows-gnu`)
 - **WinLibs MinGW-w64 (MSVCRT)** (`gcc.exe`, `dlltool.exe`, `windres.exe`)
-- **`rclone.exe`** beside `DriveSync.exe` (auto-downloaded if missing)
+- **`rclone.exe`** in the root of the repository. Release builds pack it into `DriveSync.exe`; without it, the app downloads it at first start.
 - **WinFsp** *(optional, runtime only)* for Drive letter mounting
 
 ### Build Command
@@ -86,7 +100,8 @@ dist\DriveSync.exe
 │   ├── rclone.rs        # Sync loop, --rc live stats, JSON log tailer, pipeline, zip, retry
 │   ├── review.rs        # Drive-only diff scan, safe restore, Drive trash
 │   ├── library.rs       # Drive browser, folder/file download, WinFsp mount & VFS cache
-│   ├── watcher.rs       # Recursive folder watcher with 12s debounce
+│   ├── watcher.rs       # Notices edited files in the copied folders
+│   ├── changes.rs       # Sends edited files on their own, and catches up at start
 │   ├── ipc.rs           # Local 127.0.0.1:48219 single-instance IPC server
 │   ├── fonts.rs         # Fonts that ship with Windows
 │   ├── ui.rs            # Window, navigation, dialogs, Ctrl+K
@@ -95,6 +110,18 @@ dist\DriveSync.exe
 ├── build-portable.ps1   # Test & release packager outputting dist\DriveSync.exe
 └── exclude.txt          # Default rclone exclusion patterns
 ```
+
+---
+
+## Speed
+
+Google Drive takes each file over one connection, so **Files at once** in Settings is the number of connections. Two limits lie outside the app: the upload speed of the line, and Drive's own pace for creating files, which many tiny files run into long before the API quota. The **Large and small together** order keeps big files moving beside the tiny ones, so the line stays full.
+
+---
+
+## License
+
+DriveSync is free to use, and is not open source. Copyright (c) 2026 DC27 (Dikshant Chitara), all rights reserved. It may not be copied, changed, republished or sold. See [`LICENSE`](../LICENSE). Software by others inside the app keeps its own licenses, listed in [`THIRD-PARTY.txt`](../THIRD-PARTY.txt).
 
 ---
 

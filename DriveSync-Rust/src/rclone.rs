@@ -259,6 +259,14 @@ fn setup_fault(stderr: &str) -> Option<String> {
     Some(format!("rclone could not start: {}", line.trim().chars().take(240).collect::<String>()))
 }
 
+/// Windows ignores case in names, so the rules do too.
+pub fn exclude_args(file: &Path) -> Vec<String> {
+    if !file.exists() {
+        return Vec::new();
+    }
+    vec!["--ignore-case".into(), "--exclude-from".into(), file.to_string_lossy().into_owned()]
+}
+
 /// Asks rclone itself whether it accepts these exclude rules.
 pub fn check_exclude_rules(rclone_path: &str, exclude_file: &Path) -> Result<(), String> {
     let args = [
@@ -522,7 +530,7 @@ pub fn refresh_accounts_and_quota(state: AppHandle) {
                 }
             }
             let msg = format!(
-                "Google sign-in expired for {active}. Press Re-authorize in Accounts, then Resume."
+                "Google ended the sign-in for {active}. Press Sign in on the Account page, then Resume. If this happens every week, open Audience in Google Cloud and press Publish app."
             );
             s.auth_error = msg.clone();
             s.add_log("notice", msg);
@@ -704,7 +712,7 @@ pub fn run_rclone_auth_flow(
         );
         s.push_toast(
             "Account connected",
-            format!("{name} authorized with custom OAuth client"),
+            "Saved on this laptop. You do not need to sign in again.",
             ToastKind::Ok,
         );
     } else {
@@ -846,6 +854,7 @@ pub fn start_sync(state: AppHandle, dry_run: bool, fresh: bool, user_initiated: 
         s.track_checkpoint = !dry_run;
         s.resume_this_run = s.track_checkpoint && !fresh && s.checkpoint.resumable;
 
+        let since = if s.one_folder.is_some() || (!fresh && s.checkpoint.since > 0) { s.checkpoint.since } else { crate::changes::now_secs() };
         if s.track_checkpoint && fresh {
             s.checkpoint = Default::default();
             s.checkpoint.phase = "complete".into();
@@ -856,6 +865,9 @@ pub fn start_sync(state: AppHandle, dry_run: bool, fresh: bool, user_initiated: 
             s.checkpoint = Default::default();
             s.checkpoint.resumable = true;
             s.checkpoint.phase = "running".into();
+        }
+        if s.track_checkpoint {
+            s.checkpoint.since = since;
         }
 
         let resume = s.resume_this_run;
@@ -976,7 +988,6 @@ pub fn stop_sync(state: &AppHandle) {
             s.pause_reason = "user".into();
             s.watch_restart = false;
             s.stop_requested = true;
-            s.watcher_generation += 1; // cancels pending debounce timer
             s.checkpoint.user_hold = true;
             if s.sync.running || s.checkpoint.resumable {
                 s.checkpoint.reason = "user".into();
@@ -1016,7 +1027,6 @@ pub fn shutdown_app(state: &AppHandle) {
         s.shutting_down = true;
         s.stop_requested = true;
         s.watch_restart = false;
-        s.watcher_generation += 1;
         if s.sync.running && s.track_checkpoint {
             s.checkpoint.phase = "interrupted".into();
             s.checkpoint.reason = "shutdown".into();
@@ -1033,7 +1043,7 @@ pub fn shutdown_app(state: &AppHandle) {
             s.side_rclone_pid,
             s.active_auth_pid,
             s.review.active_pid,
-            s.backup.active_pid,
+            s.backup.active_pid.or(s.changes.pid),
             // Killing a mount restarts every unfinished upload from zero, so one that
             // still has files to send stays on. The next launch picks it up again.
             if s.mount.pending.is_empty() { s.mount.pid.take() } else { None },
@@ -1051,7 +1061,30 @@ pub fn shutdown_app(state: &AppHandle) {
     }
 }
 
+/// Finds an early copy of the next folder that outlived the last DriveSync. Copying that
+/// folder a second time beside it would leave two files of each name on Drive.
+pub fn adopt_side_copy(state: &AppHandle) {
+    for (pid, cmd) in list_rclone_commands() {
+        let low = cmd.to_lowercase();
+        if !low.contains(" copy ") || !low.contains("sync_side.jsonl") {
+            continue;
+        }
+        let mut s = state.lock().unwrap();
+        let found = s.config.folders.iter().find(|f| {
+            let target = format!("{}:{}", s.config.remote, f.remote_path.trim_matches('/'));
+            low.contains(&f.local_path.to_lowercase()) && low.contains(&target.to_lowercase())
+        });
+        if let Some((key, path)) = found.map(|f| (f.key(), f.local_path.clone())) {
+            s.side_rclone_pid = Some(pid);
+            s.side_folder_key = key;
+            s.add_log("info", format!("{path} is still being copied from before. It is left to finish first."));
+            return;
+        }
+    }
+}
+
 pub fn adopt_live_copy(state: AppHandle) -> bool {
+    adopt_side_copy(&state);
     let cmds = list_rclone_commands();
     for (pid, cmd) in cmds {
         let low = cmd.to_ascii_lowercase();
@@ -1190,7 +1223,9 @@ fn build_copy_args(
     args.push("--buffer-size".into());
     args.push(format!("{}M", buffer_mb_for(transfers)));
     args.push("--max-buffer-memory".into());
-    args.push("2G".into());
+    args.push("256M".into());
+    // Gives the memory of finished pieces back to Windows straight away.
+    args.push("--use-mmap".into());
     args.push("--retries".into());
     args.push("12".into());
     args.push("--retries-sleep".into());
@@ -1227,10 +1262,7 @@ fn build_copy_args(
         args.push("--min-age".into());
         args.push(format!("{}m", cfg.min_age_minutes));
     }
-    if exclude_path.exists() {
-        args.push("--exclude-from".into());
-        args.push(exclude_path.to_string_lossy().into_owned());
-    }
+    args.extend(exclude_args(exclude_path));
     args.push("--use-json-log".into());
     args.push("--stats".into());
     args.push("2s".into());
@@ -2410,7 +2442,7 @@ fn add_zip_tree(
         } else {
             format!("{rel}/{name}")
         };
-        if is_excluded_rel(&child, patterns) {
+        if path.is_dir() && is_excluded_rel(&format!("{child}/"), patterns) || is_excluded_rel(&child, patterns) {
             continue;
         }
         if path.is_dir() {
@@ -2466,7 +2498,9 @@ struct LogLine {
 
 fn read_log_line(raw: &str, folder: &str) -> Option<LogLine> {
     let raw = raw.trim();
-    if raw.is_empty() {
+    // Most lines are debug chatter, five or more for each file. Parsing them all cost more
+    // processor time than the rest of the app.
+    if raw.is_empty() || (raw.contains("\"level\":\"debug\"") && !raw.contains("nchanged skipping")) {
         return None;
     }
     let json = serde_json::from_str::<serde_json::Value>(raw).ok();
@@ -2807,6 +2841,55 @@ fn record_skip(s: &mut crate::state::SharedState, obj: &str, size: i64) {
         let lbl = compare_label(&s.config.compare_mode);
         s.add_log("skip", format!("Already on Drive ({lbl}): {name}"));
     }
+}
+
+/// Arguments for sending a short list of edited files. Contents are always compared: an
+/// edit that keeps the size, or a restored date, must still replace the copy on Drive.
+pub fn changed_files_args(cfg: &AppConfig, fm: &FolderMapping, list: &Path, files: usize) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "copy".into(),
+        fm.local_path.clone(),
+        format!("{}:{}", cfg.remote, fm.remote_path.trim_matches('/')),
+        "--files-from-raw".into(),
+        list.to_string_lossy().into_owned(),
+        "--bwlimit".into(),
+        cfg.bwlimit_arg(),
+        "--drive-pacer-min-sleep".into(),
+        format!("{}ms", cfg.pacer_min_sleep_ms),
+    ];
+    args.extend(
+        "--checksum --transfers 8 --checkers 8 --retries 3 --retries-sleep 5s --low-level-retries 10 --contimeout 60s --use-json-log --log-level INFO --stats 0"
+            .split(' ')
+            .map(String::from),
+    );
+    if files <= 200 {
+        args.push("--no-traverse".into());
+    }
+    if cfg.tps_limit > 0 {
+        args.extend(["--tpslimit".into(), cfg.tps_limit.to_string()]);
+    }
+    args
+}
+
+/// Lists what such a copy sent, and settles earlier failures of the same files.
+pub fn note_sent_files(s: &mut crate::state::SharedState, log: &str, local_root: &str) -> Vec<String> {
+    let mut sent = Vec::new();
+    for line in log.lines() {
+        let Ok(m) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let text = |k: &str| m.get(k).and_then(|v| v.as_str()).unwrap_or("");
+        let (msg, obj) = (text("msg"), text("object"));
+        if !msg.starts_with("Copied") || obj.is_empty() {
+            continue;
+        }
+        let (tag, verb) = if msg.contains("replaced") { ("Updated", "Replaced on Drive") } else { ("New", "Added to Drive") };
+        record_upload(s, obj, tag, m.get("size").and_then(|v| v.as_i64()).unwrap_or(0), local_root);
+        s.add_log("upload", format!("{verb}: {obj}"));
+        let entry = format!("{local_root}|{obj}");
+        s.checkpoint.failed_files.retain(|f| !f.eq_ignore_ascii_case(&entry));
+        s.sync.failed_files.retain(|f| !f.eq_ignore_ascii_case(obj));
+        sent.push(format!("{verb}: {obj}"));
+    }
+    sent
 }
 
 fn record_upload(s: &mut crate::state::SharedState, obj: &str, tag: &str, json_size: i64, local_root: &str) {

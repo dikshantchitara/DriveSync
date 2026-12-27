@@ -96,6 +96,7 @@ enum Modal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActivityTab {
     History,
+    Edits,
     Uploaded,
     Skipped,
 }
@@ -120,6 +121,11 @@ pub struct DriveSyncApp {
 
     tab: Tab,
     tab_since: Instant,
+    /// Whether the page now open is further down the rail than the one before.
+    tab_down: bool,
+    /// Files drawn on the way to Drive, kept while they come and go.
+    threads: Vec<theme::Thread>,
+    headline: (&'static str, Instant),
     show_all_files: bool,
     activity_tab: ActivityTab,
     activity_query: String,
@@ -140,6 +146,8 @@ pub struct DriveSyncApp {
     excludes_dirty: bool,
     excludes_error: String,
     rules_busy: bool,
+    exclude_name: String,
+    picked_exclude: Arc<Mutex<Option<String>>>,
     checked_rules: Arc<Mutex<Option<(String, bool, Result<String, String>)>>>,
 
     // Failed files selection
@@ -180,6 +188,7 @@ pub struct DriveSyncApp {
     draft_autostart: bool,
     draft_resume: bool,
     draft_notify: bool,
+    draft_awake: bool,
     settings_dirty: bool,
 
     palette_open: bool,
@@ -229,6 +238,9 @@ impl DriveSyncApp {
             motion: animations_enabled(),
             tab,
             tab_since: Instant::now(),
+            tab_down: true,
+            threads: Vec::new(),
+            headline: ("", Instant::now()),
             show_all_files: false,
             activity_tab: ActivityTab::History,
             activity_query: String::new(),
@@ -245,6 +257,8 @@ impl DriveSyncApp {
             excludes_dirty: false,
             excludes_error: String::new(),
             rules_busy: false,
+            exclude_name: String::new(),
+            picked_exclude: Arc::new(Mutex::new(None)),
             checked_rules: Arc::new(Mutex::new(None)),
             drop_selected: HashMap::new(),
             review_query: String::new(),
@@ -277,6 +291,7 @@ impl DriveSyncApp {
             draft_autostart: auto,
             draft_resume: cfg.resume_on_launch,
             draft_notify: cfg.notify_on_complete,
+            draft_awake: cfg.keep_awake,
             settings_dirty: false,
             palette_open: false,
             palette_query: String::new(),
@@ -325,6 +340,7 @@ impl DriveSyncApp {
 
     fn go(&mut self, tab: Tab) {
         if self.tab != tab {
+            self.tab_down = tab as u8 > self.tab as u8;
             self.tab = tab;
             self.tab_since = Instant::now();
         }
@@ -338,6 +354,8 @@ impl DriveSyncApp {
     /// enough to be felt as a stutter.
     fn check_rules(&mut self, ctx: &egui::Context, then_count: bool) {
         self.rules_busy = true;
+        // Keeps the draft from being replaced by the saved text while it is checked.
+        self.excludes_dirty = true;
         let (state, slot, ctx) = (self.state.clone(), self.checked_rules.clone(), ctx.clone());
         let draft = self.draft_excludes.clone();
         thread::spawn(move || {
@@ -347,6 +365,15 @@ impl DriveSyncApp {
         });
     }
 
+    /// Adds one thing to leave out and saves it at once.
+    fn leave_out(&mut self, ctx: &egui::Context, rule: &str) {
+        if self.draft_excludes.lines().any(|l| l.trim().eq_ignore_ascii_case(rule)) {
+            return self.toast("Already left out", crate::config::describe_rule(rule).0, ToastKind::Info);
+        }
+        self.draft_excludes = format!("{}\n{rule}", self.draft_excludes.trim_end());
+        self.check_rules(ctx, false);
+    }
+
     fn take_checked_rules(&mut self) {
         let Some((sent, then_count, result)) = self.checked_rules.lock().unwrap().take() else { return };
         self.rules_busy = false;
@@ -354,6 +381,8 @@ impl DriveSyncApp {
             Err(e) => self.excludes_error = e,
             Ok(text) => {
                 self.excludes_error.clear();
+                // The folder watcher works by the same rules.
+                self.watchers.lock().unwrap().reload(&self.state);
                 if self.draft_excludes == sent {
                     self.draft_excludes = text;
                     self.excludes_dirty = false;
@@ -361,7 +390,7 @@ impl DriveSyncApp {
                 if then_count {
                     begin_preview_scan(self.state.clone(), "");
                 } else {
-                    self.toast("Rules saved", "Used from the next copy.", ToastKind::Ok);
+                    self.toast("Saved what to leave out", "Used from the next copy.", ToastKind::Ok);
                 }
             }
         }
@@ -398,6 +427,7 @@ impl DriveSyncApp {
         s.config.pipeline_folders = self.draft_pipeline;
         s.config.resume_on_launch = self.draft_resume;
         s.config.notify_on_complete = self.draft_notify;
+        s.config.keep_awake = self.draft_awake;
         s.config.sanitize();
         self.settings_dirty = false;
     }
@@ -518,6 +548,7 @@ impl DriveSyncApp {
             self.draft_autostart = s.autostart_enabled;
             self.draft_resume = s.config.resume_on_launch;
             self.draft_notify = s.config.notify_on_complete;
+            self.draft_awake = s.config.keep_awake;
         }
     }
 }
@@ -525,6 +556,15 @@ impl DriveSyncApp {
 impl eframe::App for DriveSyncApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.take_checked_rules();
+        // Waits for a save that is still going, so neither change is lost.
+        let picked = if self.rules_busy { None } else { self.picked_exclude.lock().unwrap().take() };
+        if let Some(path) = picked {
+            let rule = crate::config::rule_for_folder(&path, &self.state.lock().unwrap().config.folders);
+            match rule {
+                Ok(rule) => self.leave_out(ctx, &rule),
+                Err(why) => self.toast("Nothing to leave out", why, ToastKind::Info),
+            }
+        }
         if let Some((is_sync_folder, lp)) = self.picked_folder.lock().unwrap().take() {
             if is_sync_folder {
                 let added = {
@@ -559,7 +599,8 @@ impl eframe::App for DriveSyncApp {
             }
         }
 
-        if let Some(json_path) = self.picked_oauth_json.lock().unwrap().take() {
+        let picked = self.picked_oauth_json.lock().unwrap().take();
+        if let Some(json_path) = picked {
             let fname = json_path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -571,8 +612,11 @@ impl eframe::App for DriveSyncApp {
                         self.draft_client_id = cid.clone();
                         self.draft_client_secret.clear();
                         self.auth_dirty = false;
-                        {
+                        let signed_in = {
                             let mut s = self.state.lock().unwrap();
+                            let same = s.remotes.iter().any(|r| {
+                                r.has_token && r.client_id == cid && r.name.eq_ignore_ascii_case(&sanitize_remote_name(&self.draft_remote))
+                            });
                             s.config.remote = sanitize_remote_name(&self.draft_remote);
                             s.config.root_folder_id = self.draft_root_id.trim().to_string();
                             s.config.client_id = cid;
@@ -584,26 +628,26 @@ impl eframe::App for DriveSyncApp {
                             s.save_config();
                             s.add_log(
                                 "info",
-                                format!("Imported Custom OAuth credentials from {fname}."),
+                                format!("Saved the Google client from {fname}."),
                             );
                             if let Some(ref w) = warn {
                                 s.add_log("notice", w.clone());
                             }
-                            s.push_toast(
-                                "OAuth JSON imported",
-                                format!("Loaded credentials from {fname}"),
-                                ToastKind::Ok,
-                            );
-                        }
-                        self.client_switch_status = if let Some(w) = warn {
-                            format!("Imported from {fname}. {w}")
-                        } else {
-                            format!("Imported credentials from {fname}. Now press Sign in.")
+                            same
                         };
+                        // The file is only good for signing in, so that comes next by itself.
+                        if signed_in {
+                            self.toast("Already signed in", "This file is saved, and the account still works.", ToastKind::Ok);
+                        } else {
+                            self.start_custom_oauth_auth();
+                        }
+                        if let Some(w) = warn {
+                            self.client_switch_status = format!("{} {w}", self.client_switch_status);
+                        }
                     }
                     Err(e) => {
                         self.client_switch_status = e.clone();
-                        self.state.lock().unwrap().push_toast("Invalid OAuth JSON", e, ToastKind::Bad);
+                        self.state.lock().unwrap().push_toast("That is not a Google client file", e, ToastKind::Bad);
                     }
                 },
                 Err(e) => {
@@ -629,6 +673,7 @@ impl eframe::App for DriveSyncApp {
             if !exit_now && self.tray.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                crate::win::trim_memory();
             }
         }
 
@@ -709,10 +754,11 @@ impl DriveSyncApp {
     fn draw_page(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let left = gutter(ui.available_width());
         let width = ui.available_width() - 2.0 * left;
-        let t = if self.motion { self.tab_since.elapsed().as_secs_f32() / 0.24 } else { 1.0 };
+        let since = if self.motion { self.tab_since.elapsed().as_secs_f32() } else { f32::INFINITY };
+        theme::start_page(ui.ctx(), since, if self.tab_down { 18.0 } else { -18.0 });
         egui::Frame::none().inner_margin(egui::Margin { left, right: left, top: 0.0, bottom: 24.0 }).show(ui, |ui| {
             ui.set_width(width);
-            rise(ui, t, 14.0, |ui| match self.tab {
+            match self.tab {
                 Tab::Dashboard => self.draw_dashboard(ui, p),
                 Tab::Folders => self.draw_folders(ui, p),
                 Tab::Drive => self.draw_drive(ui, p),
@@ -720,7 +766,7 @@ impl DriveSyncApp {
                 Tab::Logs => self.draw_logs(ui, p),
                 Tab::Account => self.draw_account(ui, p),
                 Tab::Settings => self.draw_settings(ui, p),
-            });
+            }
         });
     }
 
@@ -740,9 +786,9 @@ impl DriveSyncApp {
 
         ui.spacing_mut().item_spacing.y = 4.0;
         let picked = Tab::ALL.iter().position(|t| *t == self.tab).unwrap_or(0) as f32;
-        let y = glide(ui.ctx(), Id::new("rail_highlight"), picked * 46.0);
-        let at = ui.cursor().min + vec2(0.0, y);
-        let highlight = Rect::from_min_size(at, vec2(ui.available_width(), 42.0));
+        let (a, b) = theme::stretch(ui.ctx(), Id::new("rail_highlight"), picked * 46.0, picked * 46.0 + 42.0);
+        let at = ui.cursor().min;
+        let highlight = Rect::from_min_max(at + vec2(0.0, a), at + vec2(ui.available_width(), b));
         ui.painter().rect_filled(highlight, Rounding::same(10.0), p.panel);
         for tab in Tab::ALL {
             if nav_item(ui, p, tab.icon(), tab.label(), self.tab == tab).clicked() {
@@ -827,7 +873,11 @@ impl DriveSyncApp {
                 ui.add_space(14.0);
                 ui.label(RichText::new(format!("{}/s", format_bytes_short(shown as f64))).font(display(34.0)).color(p.moving));
             }
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            if self.headline.0 != title {
+                self.headline = (title, Instant::now());
+            }
+            let t = if self.motion { self.headline.1.elapsed().as_secs_f32() / 0.26 } else { 1.0 };
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| rise(ui, t, 10.0, |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.add_space(if detail.is_empty() { 27.0 } else { 15.0 });
@@ -836,7 +886,7 @@ impl DriveSyncApp {
                         line(ui, &detail, body(14.0), p.ink_2);
                     }
                 });
-            });
+            }));
         });
     }
 
@@ -869,8 +919,9 @@ impl DriveSyncApp {
             if age >= LIFE {
                 continue;
             }
-            let shown = if self.motion { theme::ease_out((age / 0.24).min((LIFE - age) / 0.2)) } else { 1.0 };
-            if shown < 1.0 {
+            let shown = if self.motion { if age < 1.0 { theme::settle(age / 0.42) } else { theme::ease_out((LIFE - age) / 0.2) } } else { 1.0 };
+            let place = glide(ctx, Id::new(("toast_y", t.id)), y);
+            if age < 0.42 || shown < 1.0 {
                 ctx.request_repaint();
             } else {
                 ctx.request_repaint_after(Duration::from_secs_f32((LIFE - 0.2 - age).max(0.02)));
@@ -883,9 +934,9 @@ impl DriveSyncApp {
             let area = egui::Area::new(Id::new(("toast", t.id)))
                 .order(Order::Tooltip)
                 .interactable(false)
-                .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0 + (1.0 - shown) * 40.0, y))
+                .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0 + (1.0 - shown) * 60.0, place))
                 .show(ctx, |ui| {
-                    ui.multiply_opacity(shown);
+                    ui.multiply_opacity(shown.clamp(0.0, 1.0));
                     float_frame(ui, p).inner_margin(egui::Margin::symmetric(16.0, 12.0)).show(ui, |ui| {
                         ui.set_width(300.0);
                         ui.horizontal_top(|ui| {
@@ -1006,7 +1057,15 @@ impl DriveSyncApp {
         ui.add_space(8.0);
         note(ui, p, "Copies your folders to Google Drive, one way. It never deletes a Drive file unless you pick it yourself.");
         ui.add_space(4.0);
+        note(ui, p, "Copyright 2026 DC27. Free for anyone to use. It may not be copied, changed, sold or passed off as someone else's work.");
+        ui.add_space(4.0);
         ui.hyperlink_to("Source code on GitHub", "https://github.com/dikshantchitara/DriveSync");
+        if ui.link("Software by others in this app, and its licenses").clicked() {
+            let file = self.state.lock().unwrap().paths.base_dir.join("THIRD-PARTY.txt");
+            if fs::write(&file, include_str!("../../THIRD-PARTY.txt")).is_ok() {
+                crate::win::open_shell(&file.to_string_lossy());
+            }
+        }
         ui.add_space(12.0);
         theme::row_from_right(ui, |ui| button(ui, p, Btn::Plain, "", "Close").clicked())
     }
