@@ -1,5 +1,6 @@
 use super::{DriveSyncApp, LogFilter};
 use crate::rclone::{open_logs_folder, shorten_user_log};
+use crate::state::ToastKind;
 use crate::theme::{self, button, icon, note, panel, Btn, Palette, Tone};
 use eframe::egui;
 use egui::{Align, Layout, RichText, TextWrapMode};
@@ -76,6 +77,7 @@ impl DriveSyncApp {
                 if button(ui, p, Btn::Plain, icon::COPY, "Copy these lines").clicked() {
                     let text: Vec<String> = rows.iter().map(|(t, l, m)| format!("{t}  [{l}]  {m}")).collect();
                     ui.ctx().copy_text(text.join("\n"));
+                    self.toast("Lines copied", theme::count(text.len(), "line"), ToastKind::Ok);
                 }
                 if button(ui, p, Btn::Plain, "", "Clear view").clicked() {
                     self.cleared_before_log_id = last_id;

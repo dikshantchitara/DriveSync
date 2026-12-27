@@ -16,7 +16,7 @@ pub struct RemoteInfo {
     pub root_folder_id: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct QuotaInfo {
     pub total: i64,
@@ -260,6 +260,7 @@ pub struct DriveBrowserState {
     pub path: String,
     pub error: String,
     pub items: Vec<DriveBrowserItem>,
+    pub loaded_at: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -350,6 +351,10 @@ pub struct SharedState {
     pub history: Vec<RunRecord>,
     pub remotes: Vec<RemoteInfo>,
     pub quota: QuotaInfo,
+    /// When Google last answered.
+    pub quota_at: String,
+    /// Buttons whose work is still going on.
+    pub busy: std::collections::HashSet<String>,
     pub pending_auth_url: String,
     pub auth_error: String,
     pub active_auth_pid: Option<u32>,
@@ -431,6 +436,27 @@ pub struct SharedState {
 
 pub type AppHandle = Arc<Mutex<SharedState>>;
 
+/// What a button's work came to: title, detail, kind.
+pub type Outcome = (&'static str, String, ToastKind);
+
+/// Runs a button's work off the UI thread. `busy` holds `key` until it ends, for at least
+/// half a second so a quick answer is still seen, and a toast then says what came of it.
+/// A second press while it runs does nothing.
+pub fn run_task(state: &AppHandle, key: &str, work: impl FnOnce(&AppHandle) -> Outcome + Send + 'static) {
+    if !state.lock().unwrap().busy.insert(key.into()) {
+        return;
+    }
+    let (state, key) = (state.clone(), key.to_string());
+    std::thread::spawn(move || {
+        let began = Instant::now();
+        let (title, detail, kind) = work(&state);
+        std::thread::sleep(std::time::Duration::from_millis(500).saturating_sub(began.elapsed()));
+        let mut s = state.lock().unwrap();
+        s.busy.remove(&key);
+        s.push_toast(title, detail, kind);
+    });
+}
+
 impl SharedState {
     pub fn new(paths: AppPaths, rclone_path: String, config: AppConfig) -> Self {
         let excludes_text = fs::read_to_string(&paths.exclude_path).unwrap_or_default();
@@ -449,6 +475,8 @@ impl SharedState {
             history: Vec::new(),
             remotes: Vec::new(),
             quota: QuotaInfo::default(),
+            quota_at: String::new(),
+            busy: Default::default(),
             pending_auth_url: String::new(),
             auth_error: String::new(),
             active_auth_pid: None,
@@ -542,6 +570,8 @@ impl SharedState {
             created: Instant::now(),
         };
         self.next_toast_id += 1;
+        // The newest answer to the same button takes the place of the last one.
+        self.toasts.retain(|t| t.title != toast.title);
         self.toasts.push(toast);
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
@@ -552,6 +582,16 @@ impl SharedState {
         self.remotes
             .iter()
             .any(|r| r.name.eq_ignore_ascii_case(&self.config.remote) && r.has_token)
+    }
+
+    /// Whether signing in would change anything: there is no working account, or the saved
+    /// Google client is not the one the account was signed in with.
+    pub fn needs_sign_in(&self) -> bool {
+        let client = self.config.client_id.trim();
+        let ready = |r: &RemoteInfo| {
+            r.name.eq_ignore_ascii_case(&self.config.remote) && r.has_token && r.has_custom_client && (client.is_empty() || r.client_id == client)
+        };
+        !self.auth_error.is_empty() || !self.remotes.iter().any(ready)
     }
 
     /// A running copy keeps its client in memory but reads new tokens from rclone's file,

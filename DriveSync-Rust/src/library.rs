@@ -3,7 +3,7 @@ use crate::rclone::{
     drain_pipes, free_rc_port, query_rc_stats, rc_args, rc_port_of, run_rclone_exit,
     spawn_no_window, trim_err,
 };
-use crate::state::{AppHandle, DriveBrowserItem, PendingUpload, PreviewSnapshot};
+use crate::state::{AppHandle, DriveBrowserItem, PendingUpload, PreviewSnapshot, ToastKind};
 use crate::win::{kill_pid, list_rclone_commands, winfsp_installed};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -99,6 +99,7 @@ pub fn begin_preview_scan(state: AppHandle, local_path: &str) {
 
         let mut s = state.lock().unwrap();
         s.preview.running = false;
+        s.push_toast("Counted", format!("{total_files} files would be copied."), ToastKind::Ok);
         s.preview.files = total_files;
         s.preview.bytes = total_bytes;
         s.preview.capped = capped;
@@ -212,6 +213,7 @@ pub fn begin_drive_list(state: AppHandle, sub: &str) {
         }
         let mut s = state.lock().unwrap();
         s.drive_browser.items = items;
+        s.drive_browser.loaded_at = if error.is_empty() { chrono::Local::now().format("%H:%M:%S").to_string() } else { String::new() };
         s.drive_browser.error = error;
         s.drive_browser.busy = false;
     });
@@ -387,6 +389,9 @@ fn run_download_process(
                             } else {
                                 format!("Download stopped. {}", trim_err(&why, code))
                             };
+                            let (title, kind) = if code == 0 { ("Download finished", ToastKind::Ok) } else { ("Download stopped", ToastKind::Bad) };
+                            let detail = s.backup.status.clone();
+                            s.push_toast(title, detail, kind);
                         }
                         break;
                     }
@@ -525,7 +530,7 @@ pub fn refresh_mount_state(state: &AppHandle, force_scan: bool) {
                 s.push_toast(
                     "Uploads finished",
                     format!("Everything pasted into {letter}: is on Drive."),
-                    crate::state::ToastKind::Ok,
+                    ToastKind::Ok,
                 );
             }
             return;

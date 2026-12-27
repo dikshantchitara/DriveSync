@@ -1,6 +1,6 @@
 use crate::config::{is_excluded_rel, load_exclude_patterns, FolderMapping};
 use crate::rclone::{exclude_args, run_rclone_exit, spawn_no_window, trim_err};
-use crate::state::{AppHandle, ReviewItem, ReviewSnapshot};
+use crate::state::{AppHandle, ReviewItem, ReviewSnapshot, ToastKind};
 use chrono::Local;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -293,6 +293,7 @@ fn run_review_scan(state: AppHandle) {
     };
     let lvl = if s.review.error.is_empty() { "info" } else { "error" };
     s.add_log(lvl, format!("Drive-only review: {log_msg}"));
+    s.push_toast("Finished looking", log_msg, if lvl == "info" { ToastKind::Ok } else { ToastKind::Bad });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -574,7 +575,8 @@ fn run_review_delete(state: AppHandle, jobs: Vec<ReviewItem>) {
     s.review.scanned_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let lvl = if errors.is_empty() { "notice" } else { "error" };
     let msg = s.review.delete_status.clone();
-    s.add_log(lvl, msg);
+    s.add_log(lvl, msg.clone());
+    s.push_toast("Drive trash", msg, if errors.is_empty() { ToastKind::Ok } else { ToastKind::Bad });
 }
 
 pub fn try_begin_review_restore(state: AppHandle, requested: Vec<String>) -> Result<usize, String> {
@@ -760,7 +762,8 @@ fn run_review_restore(state: AppHandle, jobs: Vec<ReviewItem>) {
     };
     let lvl = if errors.is_empty() { "info" } else { "error" };
     let msg = s.review.restore_status.clone();
-    s.add_log(lvl, msg);
+    s.add_log(lvl, msg.clone());
+    s.push_toast("Brought back", msg, if errors.is_empty() { ToastKind::Ok } else { ToastKind::Bad });
 }
 
 #[cfg(test)]

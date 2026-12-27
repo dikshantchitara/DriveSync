@@ -5,17 +5,24 @@ use crate::library::{
     begin_drive_list, cancel_backup, clear_vfs_cache, start_backup, start_file_download,
     try_start_mount, try_stop_mount,
 };
-use crate::state::ToastKind;
+use crate::state::{run_task, ToastKind};
 use crate::theme::{
     self, body, button, field, glyph, heading, icon, icon_button, line, note, pair, panel, setting,
-    state_word, switch, Btn, Palette, Tone,
+    state_word, switch, wait_button, Btn, Palette, Tone,
 };
 use crate::win::open_shell;
 use eframe::egui;
 use egui::{vec2, Align, Layout, RichText, TextEdit};
-use std::thread;
 
 impl DriveSyncApp {
+    /// Turning the disk on or off takes a second or two, so the window must not wait for it.
+    pub(super) fn turn_disk_off(&self) {
+        run_task(&self.state, "disk", |st| {
+            try_stop_mount(st);
+            ("Drive letter is off", "Your files stay on Google Drive.".into(), ToastKind::Ok)
+        });
+    }
+
     pub(super) fn draw_drive(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mount = self.state.lock().unwrap().mount.clone();
         if !mount.pending.is_empty() {
@@ -28,9 +35,9 @@ impl DriveSyncApp {
     }
 
     fn draw_letter(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let (connected, m, mut at_launch) = {
+        let (connected, m, mut at_launch, busy) = {
             let s = self.state.lock().unwrap();
-            (s.is_connected(), s.mount.clone(), s.config.mount_on_launch)
+            (s.is_connected(), s.mount.clone(), s.config.mount_on_launch, s.busy.clone())
         };
         theme::title_row(ui, p, "Google Drive as a disk", |ui| {
             if m.running {
@@ -77,9 +84,9 @@ impl DriveSyncApp {
                 if button(ui, p, Btn::Plain, icon::OPEN, &format!("Open {}:", m.letter)).clicked() {
                     open_shell(&format!("{}:\\", m.letter));
                 }
-                if button(ui, p, Btn::Plain, "", "Turn off").clicked() {
+                if wait_button(ui, p, Btn::Plain, "", "Turn off", "Turning off", busy.contains("disk")).clicked() {
                     if m.pending.is_empty() {
-                        try_stop_mount(&self.state);
+                        self.turn_disk_off();
                     } else {
                         self.modal = Some(Modal::DriveOff);
                     }
@@ -87,35 +94,37 @@ impl DriveSyncApp {
                 return;
             }
             ui.add_enabled_ui(connected && m.winfsp_installed, |ui| {
-                if button(ui, p, Btn::Plain, icon::DRIVE, "Turn on").clicked() {
-                    match try_start_mount(self.state.clone(), &self.mount_letter, &self.mount_remote) {
-                        Ok(_) => self.mount_dirty = false,
-                        Err(e) => self.toast("Could not turn on the disk", e, ToastKind::Bad),
-                    }
+                if wait_button(ui, p, Btn::Plain, icon::DRIVE, "Turn on", "Turning on", busy.contains("disk")).clicked() {
+                    self.flush_dirty_to_state();
+                    let (letter, remote) = (self.mount_letter.clone(), self.mount_remote.clone());
+                    run_task(&self.state, "disk", move |st| match try_start_mount(st.clone(), &letter, &remote) {
+                        Ok(_) => ("Drive letter is on", format!("Open {}: to see your Drive.", letter.trim().trim_end_matches(':')), ToastKind::Ok),
+                        Err(e) => ("Could not turn on the disk", e, ToastKind::Bad),
+                    });
                 }
             });
-            if !m.winfsp_installed && button(ui, p, Btn::Plain, icon::DOWNLOAD, "Set up")
+            if !m.winfsp_installed && wait_button(ui, p, Btn::Plain, icon::DOWNLOAD, "Set up", "Setting up", busy.contains("winfsp"))
                 .on_hover_text("Installs WinFsp, the free driver that lets Windows show Drive as a disk")
                 .clicked()
             {
                 self.toast("Setting up the disk driver", "Windows will ask for permission.", ToastKind::Info);
-                let st = self.state.clone();
-                thread::spawn(move || {
-                    let done = crate::win::install_winfsp();
-                    let mut s = st.lock().unwrap();
-                    if done {
-                        s.push_toast("Ready", "You can turn the drive letter on now.", ToastKind::Ok);
+                run_task(&self.state, "winfsp", |_| {
+                    if crate::win::install_winfsp() {
+                        ("Ready", "You can turn the drive letter on now.".into(), ToastKind::Ok)
                     } else {
-                        s.push_toast("Not installed", "The download page is open instead. Run the installer from there.", ToastKind::Bad);
                         open_shell("https://winfsp.dev/rel/");
+                        ("Not installed", "The download page is open instead. Run the installer from there.".into(), ToastKind::Bad)
                     }
                 });
             }
             let clear = format!("Clear cache ({})", format_bytes_short(m.cache_bytes as f64));
-            if m.cache_bytes > 0 && button(ui, p, Btn::Plain, icon::TRASH, &clear).clicked() {
-                if let Err(e) = clear_vfs_cache(&self.state) {
-                    self.toast("Cache kept", e, ToastKind::Bad);
-                }
+            let clearing = busy.contains("cache");
+            if (m.cache_bytes > 0 || clearing) && wait_button(ui, p, Btn::Plain, icon::TRASH, &clear, "Clearing", clearing).clicked() {
+                let size = format_bytes_short(m.cache_bytes as f64);
+                run_task(&self.state, "cache", move |st| match clear_vfs_cache(st) {
+                    Ok(_) => ("Cache cleared", format!("{size} is free again on this laptop."), ToastKind::Ok),
+                    Err(e) => ("Cache kept", e, ToastKind::Bad),
+                });
             }
         });
     }
@@ -178,9 +187,12 @@ impl DriveSyncApp {
         }
         ui.add_space(4.0);
         if b.running {
-            if button(ui, p, Btn::Plain, "", "Cancel download").clicked() {
-                let st = self.state.clone();
-                thread::spawn(move || cancel_backup(&st));
+            let cancelling = self.state.lock().unwrap().busy.contains("cancel");
+            if wait_button(ui, p, Btn::Plain, "", "Cancel download", "Cancelling", cancelling).clicked() {
+                run_task(&self.state, "cancel", |st| {
+                    cancel_backup(st);
+                    ("Download cancelled", "Files that already arrived are kept.".into(), ToastKind::Ok)
+                });
             }
         } else {
             ui.add_enabled_ui(connected, |ui| {
@@ -226,6 +238,13 @@ impl DriveSyncApp {
         }
         if !b.error.is_empty() {
             ui.label(RichText::new(&b.error).color(p.bad));
+            return;
+        }
+        if !b.loaded_at.is_empty() {
+            note(ui, p, &format!("{}, loaded at {}", theme::count(b.items.len(), "item"), b.loaded_at));
+            ui.add_space(4.0);
+        }
+        if b.items.is_empty() && !b.loaded_at.is_empty() {
             return;
         }
         if b.items.is_empty() {

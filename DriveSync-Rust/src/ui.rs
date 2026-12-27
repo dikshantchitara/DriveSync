@@ -4,14 +4,13 @@ use crate::config::{
 };
 use crate::logo::{paint_vector_logo, LogoStatus};
 use crate::rclone::{
-    apply_live_settings, check_exclude_rules, open_logs_folder, start_reupload, start_sync,
-    stop_sync,
+    apply_live_settings, check_exclude_rules, open_logs_folder, pause_sync, start_reupload, start_sync,
 };
 use crate::library::begin_preview_scan;
 use crate::review::try_begin_review_delete;
-use crate::state::{AppHandle, SharedState, ToastKind};
+use crate::state::{run_task, AppHandle, SharedState, ToastKind};
 use crate::theme::{
-    self, body, button, display, glide, icon, line, nav_item, note, progress_bar,
+    self, body, button, display, glide, icon, line, nav_item, note, progress_bar, wait_button,
     rise, semibold, Btn, Palette, ThemeKind, Tone,
 };
 use crate::tray::TrayController;
@@ -817,7 +816,7 @@ impl DriveSyncApp {
     }
 
     fn draw_header(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let (title, detail, speed, running, resumable, failed) = {
+        let (title, detail, speed, running, resumable, failed, retrying, busy) = {
             let s = self.state.lock().unwrap();
             let (title, detail) = match self.tab {
                 Tab::Dashboard => dashboard::status_line(&s),
@@ -830,11 +829,13 @@ impl DriveSyncApp {
                 s.sync.running,
                 s.checkpoint.resumable && !s.sync.running,
                 !s.checkpoint.failed_files.is_empty() || !s.sync.failed_files.is_empty(),
+                s.retry.running,
+                s.busy.clone(),
             )
         };
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if running {
-                if button(ui, p, Btn::Plain, icon::PAUSE, "Pause").clicked() {
+                if wait_button(ui, p, Btn::Plain, icon::PAUSE, "Pause", "Pausing", busy.contains("pause")).clicked() {
                     self.run_command(Command::Pause);
                 }
             } else {
@@ -852,7 +853,7 @@ impl DriveSyncApp {
                     self.run_command(Command::DryRun);
                 }
             }
-            if failed && !running && button(ui, p, Btn::Plain, icon::UPLOAD, "Retry failed").clicked() {
+            if failed && !running && wait_button(ui, p, Btn::Plain, icon::UPLOAD, "Retry failed", "Uploading again", retrying).clicked() {
                 if let Err(e) = start_reupload(self.state.clone(), None) {
                     self.toast("Could not retry", e, ToastKind::Bad);
                 }
@@ -893,10 +894,7 @@ impl DriveSyncApp {
             Command::Open(tab) => self.go(tab),
             Command::Start => start_sync(self.state.clone(), false, false, true),
             Command::DryRun => start_sync(self.state.clone(), true, false, true),
-            Command::Pause => {
-                let st = self.state.clone();
-                thread::spawn(move || stop_sync(&st));
-            }
+            Command::Pause => run_task(&self.state, "pause", pause_sync),
             Command::Logs => open_logs_folder(&self.state),
             Command::Theme(kind) => self.save_theme(kind),
         }
@@ -1024,7 +1022,7 @@ impl DriveSyncApp {
                             }
                         }
                         Modal::StartOver => start_sync(self.state.clone(), false, true, true),
-                        Modal::DriveOff => crate::library::try_stop_mount(&self.state),
+                        Modal::DriveOff => self.turn_disk_off(),
                         Modal::About => {}
                     }
                 }

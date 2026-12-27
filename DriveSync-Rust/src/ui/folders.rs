@@ -1,7 +1,7 @@
 use super::{leaf, pick, DriveSyncApp};
 use crate::config::{describe_rule, format_bytes_short, rule_for_name, CODE_CACHES};
 use crate::theme::{self, 
-    body, button, icon, icon_button, line, note, panel, semibold, switch, th, Btn,
+    body, button, icon, icon_button, line, note, panel, semibold, switch, th, wait_button, Btn,
     Palette,
 };
 use crate::win::open_shell;
@@ -109,6 +109,7 @@ impl DriveSyncApp {
     }
 
     fn draw_excludes(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let counting = self.state.lock().unwrap().preview.running;
         theme::title_row(ui, p, "What to leave out", |ui| {
             ui.add_enabled_ui(!self.rules_busy, |ui| {
                 if button(ui, p, Btn::Plain, icon::FOLDER, "Choose a folder").clicked() {
@@ -117,13 +118,16 @@ impl DriveSyncApp {
                         rfd::FileDialog::new().set_directory(start).pick_folder().map(|d| d.to_string_lossy().into_owned())
                     });
                 }
-                if button(ui, p, Btn::Plain, icon::EYE, "Count what is left")
+                if wait_button(ui, p, Btn::Plain, icon::EYE, "Count what is left", "Counting", counting)
                     .on_hover_text("Counts the files that would be copied")
                     .clicked()
                 {
                     self.check_rules(ui.ctx(), true);
                 }
             });
+            if self.rules_busy {
+                ui.spinner();
+            }
         });
         note(ui, p, "These are never copied. What is already on Drive stays there.");
         ui.add_space(6.0);

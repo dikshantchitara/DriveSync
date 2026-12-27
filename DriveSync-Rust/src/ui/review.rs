@@ -2,7 +2,7 @@ use super::{DriveSyncApp, Modal};
 use crate::config::format_bytes_short;
 use crate::review::{start_review_scan, try_begin_review_restore};
 use crate::state::ToastKind;
-use crate::theme::{self, body, button, icon, line, note, panel, th, Btn, Palette};
+use crate::theme::{self, body, button, icon, line, note, panel, th, wait_button, Btn, Palette};
 use eframe::egui;
 use egui::{Align, Layout, RichText};
 use egui_extras::{Column, TableBuilder};
@@ -13,9 +13,9 @@ impl DriveSyncApp {
         let busy = rev.running || rev.deleting || rev.restoring;
         panel(ui, p, |ui| {
             theme::title_row(ui, p, "Files Drive has and this laptop does not", |ui| {
-                ui.add_enabled_ui(!busy, |ui| {
+                ui.add_enabled_ui(!rev.deleting && !rev.restoring, |ui| {
                     let label = if rev.scanned { "Look again" } else { "Look for them" };
-                    if button(ui, p, Btn::Plain, icon::SEARCH, label).clicked() {
+                    if wait_button(ui, p, Btn::Plain, icon::SEARCH, label, "Looking", rev.running).clicked() {
                         self.review_selected.clear();
                         self.review_dismissed.clear();
                         if let Err(e) = start_review_scan(self.state.clone()) {
@@ -23,7 +23,7 @@ impl DriveSyncApp {
                         }
                     }
                 });
-                if busy {
+                if rev.deleting || rev.restoring {
                     ui.spinner();
                 }
             });

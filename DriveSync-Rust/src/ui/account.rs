@@ -1,13 +1,13 @@
 use super::{pick, DriveSyncApp};
 use crate::config::{format_bytes_short, sanitize_remote_name};
 use crate::rclone::{
-    disconnect_remote, kill_active_auth_proc, refresh_accounts_and_quota, run_rclone_auth_flow,
+    check_storage, disconnect_remote, kill_active_auth_proc, run_rclone_auth_flow,
     select_remote,
 };
-use crate::state::ToastKind;
+use crate::state::{run_task, ToastKind};
 use crate::theme::{self, 
     body, button, display, field, heading, icon, line, note, notice, pair, panel, progress_bar, setting,
-    semibold, state_word, Btn, Palette, Tone,
+    semibold, state_word, wait_button, Btn, Palette, Tone,
 };
 use crate::win::open_shell;
 use eframe::egui;
@@ -79,6 +79,7 @@ impl DriveSyncApp {
                 }
                 if button(ui, p, Btn::Plain, icon::COPY, "Copy link").clicked() {
                     ui.ctx().copy_text(url.clone());
+                    self.toast("Link copied", "Paste it into any browser on this laptop.", ToastKind::Ok);
                 }
                 if button(ui, p, Btn::Plain, icon::LINK, "Open sign-in page").clicked() {
                     open_shell(&url);
@@ -138,11 +139,13 @@ impl DriveSyncApp {
     }
 
     fn draw_current(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let (connected, active, own_client, signed_in_at) = {
+        let (connected, active, own_client, signed_in_at, needed, waiting) = {
             let s = self.state.lock().unwrap();
             let r = s.remotes.iter().find(|r| r.name.eq_ignore_ascii_case(&s.config.remote));
-            (s.is_connected(), s.config.remote.clone(), r.map(|r| r.has_custom_client).unwrap_or(false), s.config.signed_in_at.clone())
+            (s.is_connected(), s.config.remote.clone(), r.map(|r| r.has_custom_client).unwrap_or(false), s.config.signed_in_at.clone(), s.needs_sign_in(), s.active_auth_pid.is_some())
         };
+        // "Add another" has a new account waiting in the fields below.
+        let needed = needed || self.auth_dirty;
         let last = if signed_in_at.is_empty() { String::new() } else { format!(" Last signed in on {signed_in_at}.") };
         heading(ui, p, "Copying to");
         line(ui, if connected { &active } else { "No account yet" }, display(30.0), p.ink);
@@ -151,6 +154,8 @@ impl DriveSyncApp {
             p,
             if !connected {
                 "Sign in once. DriveSync keeps the access on this laptop.".to_string()
+            } else if own_client && needed {
+                "Sign in to carry on with this account.".to_string()
             } else if own_client {
                 format!("Connected. You stay signed in on this laptop.{last}")
             } else {
@@ -160,7 +165,7 @@ impl DriveSyncApp {
         );
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if button(ui, p, Btn::Plain, icon::PERSON, if connected { "Sign in again" } else { "Sign in" }).clicked() {
+            if needed && wait_button(ui, p, Btn::Go, icon::PERSON, "Sign in", "Waiting for Google", waiting).clicked() {
                 self.start_custom_oauth_auth();
             }
             if button(ui, p, Btn::Plain, icon::CLOUD, "Open Drive").clicked() {
@@ -173,7 +178,10 @@ impl DriveSyncApp {
     }
 
     fn draw_storage(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let q = self.state.lock().unwrap().quota.clone();
+        let (q, at, busy) = {
+            let s = self.state.lock().unwrap();
+            (s.quota.clone(), s.quota_at.clone(), s.busy.contains("storage"))
+        };
         heading(ui, p, "Drive storage");
         if q.total <= 0 {
             note(ui, p, "Google has not reported the storage yet.");
@@ -190,16 +198,21 @@ impl DriveSyncApp {
             progress_bar(ui, p, "account_quota", used as f32 / q.total as f32, Tone::Arrived, 8.0);
         }
         ui.add_space(6.0);
-        if button(ui, p, Btn::Plain, icon::REFRESH, "Check again").clicked() {
-            let st = self.state.clone();
-            thread::spawn(move || refresh_accounts_and_quota(st));
-        }
+        ui.horizontal(|ui| {
+            ui.set_min_height(38.0);
+            if wait_button(ui, p, Btn::Plain, icon::REFRESH, "Check again", "Checking", busy).clicked() {
+                run_task(&self.state, "storage", check_storage);
+            }
+            if !at.is_empty() {
+                ui.label(RichText::new(format!("Checked at {at}")).font(body(13.0)).color(p.muted));
+            }
+        });
     }
 
     fn draw_remotes(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let (remotes, active) = {
+        let (remotes, active, busy) = {
             let s = self.state.lock().unwrap();
-            (s.remotes.clone(), s.config.remote.clone())
+            (s.remotes.clone(), s.config.remote.clone(), s.busy.clone())
         };
         theme::title_row(ui, p, "Accounts on this laptop", |ui| {
             if button(ui, p, Btn::Plain, icon::ADD, "Add another").clicked() {
@@ -225,11 +238,12 @@ impl DriveSyncApp {
                 }
                 ui.label(RichText::new(if r.has_custom_client { "Own client" } else { "Shared client" }).font(body(13.0)).color(p.muted));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if button(ui, p, Btn::Plain, "", "Disconnect").clicked() {
-                        let (st, name) = (self.state.clone(), r.name.clone());
-                        thread::spawn(move || disconnect_remote(st, &name));
+                    let (off, swap) = (format!("disconnect {}", r.name), format!("use {}", r.name));
+                    if wait_button(ui, p, Btn::Plain, "", "Disconnect", "Disconnecting", busy.contains(&off)).clicked() {
+                        let name = r.name.clone();
+                        run_task(&self.state, &off, move |st| disconnect_remote(st, &name));
                     }
-                    if !current && button(ui, p, Btn::Plain, "", "Use this one").clicked() {
+                    if (!current || busy.contains(&swap)) && wait_button(ui, p, Btn::Plain, "", "Use this one", "Changing", busy.contains(&swap)).clicked() {
                         self.draft_remote = r.name.clone();
                         self.draft_root_id = r.root_folder_id.clone();
                         if !r.client_id.is_empty() {
@@ -237,8 +251,8 @@ impl DriveSyncApp {
                         }
                         self.draft_client_secret.clear();
                         self.auth_dirty = false;
-                        let (st, name) = (self.state.clone(), r.name.clone());
-                        thread::spawn(move || select_remote(st, &name));
+                        let name = r.name.clone();
+                        run_task(&self.state, &swap, move |st| select_remote(st, &name));
                     }
                 });
             });

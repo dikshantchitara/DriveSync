@@ -1,8 +1,8 @@
 //! End-to-end checks of the sync loop: the real rclone.exe copies into a local
 //! `alias` remote, so nothing here touches Google Drive or the user's config.
 use crate::config::{AppConfig, AppPaths, FolderMapping};
-use crate::rclone::start_sync;
-use crate::state::{AppHandle, RemoteInfo, SharedState};
+use crate::rclone::{check_storage, start_sync};
+use crate::state::{run_task, AppHandle, RemoteInfo, SharedState, ToastKind};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once};
@@ -27,7 +27,7 @@ fn setup(name: &str, folders: &[&str], excludes: &str) -> Option<(AppHandle, Pat
     CONF.call_once(|| {
         fs::create_dir_all(root().join("remote")).unwrap();
         let conf = root().join("rclone.conf");
-        fs::write(&conf, format!("[fake]\ntype = alias\nremote = {}\ntoken = {{\"access_token\":\"test\"}}\n", root().join("remote").display())).unwrap();
+        fs::write(&conf, format!("[fake]\ntype = alias\nremote = {}\ntoken = {{\"access_token\":\"test\"}}\nclient_id = mine\n", root().join("remote").display())).unwrap();
         std::env::set_var("RCLONE_CONFIG", &conf);
     });
     let base = root().join(name);
@@ -234,4 +234,41 @@ fn signing_in_again_does_not_wait_for_a_copy_of_the_same_client() {
     assert!(!s.copy_blocks_sign_in("fake", "mine"));
     assert!(s.copy_blocks_sign_in("fake", "another"));
     assert!(s.copy_blocks_sign_in("second", "mine"));
+}
+
+#[test]
+fn sign_in_is_offered_only_when_it_is_needed() {
+    let Some((st, _)) = setup("sign-in-button", &[], "") else { return };
+    st.lock().unwrap().auth_error = "an old problem".into();
+    assert!(st.lock().unwrap().needs_sign_in());
+    crate::rclone::refresh_accounts_and_quota(st.clone());
+    let mut s = st.lock().unwrap();
+    assert!(!s.needs_sign_in(), "the account answers: {}", s.auth_error);
+    s.config.client_id = "a new client".into();
+    assert!(s.needs_sign_in(), "the new client was never signed in");
+    s.config.client_id = "mine".into();
+    s.remotes[0].has_token = false;
+    assert!(s.needs_sign_in(), "Google ended the sign-in");
+}
+
+#[test]
+fn a_button_shows_its_work_and_always_says_what_came_of_it() {
+    let Some((st, _)) = setup("button-work", &[], "") else { return };
+    let check = || {
+        run_task(&st, "storage", check_storage);
+        // Pressed again while it runs: must not start a second one.
+        run_task(&st, "storage", |_| ("Twice", String::new(), ToastKind::Bad));
+        assert!(st.lock().unwrap().busy.contains("storage"));
+        let began = Instant::now();
+        wait_for(&st, 20, "the check to end", |s| s.busy.is_empty());
+        assert!(began.elapsed() >= Duration::from_millis(400), "too quick to be seen");
+    };
+    check();
+    let first = st.lock().unwrap().next_toast_id;
+    check();
+    let s = st.lock().unwrap();
+    assert_eq!(s.next_toast_id, first + 1, "the second check answers too");
+    assert_eq!(s.toasts.len(), 1, "and takes the place of the first answer");
+    assert_eq!(s.toasts[0].title, "Storage checked");
+    assert!(!s.quota_at.is_empty());
 }

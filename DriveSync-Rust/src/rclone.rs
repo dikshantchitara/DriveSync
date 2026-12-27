@@ -3,7 +3,7 @@ use crate::config::{
     is_excluded_rel, load_exclude_patterns, order_by_arg, sanitize_remote_name, AppConfig,
     FolderMapping,
 };
-use crate::state::{rotate_logs, AppHandle, QuotaInfo, RemoteInfo, ToastKind, TransferItem};
+use crate::state::{rotate_logs, AppHandle, Outcome, QuotaInfo, RemoteInfo, ToastKind, TransferItem};
 use crate::win::{
     is_metered_connection, is_network_online, kill_pid, list_rclone_commands, open_shell,
     CREATE_NO_WINDOW,
@@ -438,7 +438,8 @@ fn restore_or_cleanup_rclone_section(name: &str, prev: Option<(String, bool)>) {
     let _ = fs::write(&conf, next.as_bytes());
 }
 
-pub fn refresh_accounts_and_quota(state: AppHandle) {
+/// Reads the accounts and the storage figures. True when Google answered.
+pub fn refresh_accounts_and_quota(state: AppHandle) -> bool {
     let rclone = {
         let s = state.lock().unwrap();
         s.rclone_path.clone()
@@ -539,14 +540,41 @@ pub fn refresh_accounts_and_quota(state: AppHandle) {
 
     // A failed lookup keeps the last known figures instead of showing zero.
     let mut s = state.lock().unwrap();
+    let answered = quota.is_some();
     if let Some(q) = quota {
         s.quota = q;
+        s.quota_at = chrono::Local::now().format("%H:%M:%S").to_string();
+        // Google just answered, so an older sign-in problem is over.
+        s.auth_error.clear();
     } else if !is_connected {
         s.quota = QuotaInfo::default();
+        s.quota_at.clear();
+    }
+    answered
+}
+
+/// The answer to a button that asks Google, also when nothing changed.
+fn google_outcome(state: &AppHandle, answered: bool, title: &'static str, detail: String) -> Outcome {
+    let s = state.lock().unwrap();
+    if answered {
+        (title, detail, ToastKind::Ok)
+    } else if s.needs_sign_in() {
+        ("Sign-in needed", format!("Press Sign in on the Account page to connect {}.", s.config.remote), ToastKind::Bad)
+    } else {
+        ("Google Drive did not answer", "Check the internet connection, then try again.".into(), ToastKind::Bad)
     }
 }
 
-pub fn select_remote(state: AppHandle, raw_name: &str) {
+pub fn check_storage(state: &AppHandle) -> Outcome {
+    let before = state.lock().unwrap().quota.clone();
+    let answered = refresh_accounts_and_quota(state.clone());
+    let now = state.lock().unwrap().quota.clone();
+    let free = format_bytes_short(now.free as f64);
+    let detail = if now == before { format!("Nothing changed: {free} free.") } else { format!("{free} free now.") };
+    google_outcome(state, answered, "Storage checked", detail)
+}
+
+pub fn select_remote(state: &AppHandle, raw_name: &str) -> Outcome {
     let name = sanitize_remote_name(raw_name);
     let conf_info = inspect_rclone_conf();
     {
@@ -567,7 +595,8 @@ pub fn select_remote(state: AppHandle, raw_name: &str) {
         s.save_config();
         s.add_log("info", format!("Switched active Google Drive remote to '{name}'."));
     }
-    refresh_accounts_and_quota(state);
+    let answered = refresh_accounts_and_quota(state.clone());
+    google_outcome(state, answered, "Account changed", format!("Files are now copied to {name}."))
 }
 
 pub fn kill_active_auth_proc(state: &AppHandle) {
@@ -730,6 +759,8 @@ pub fn run_rclone_auth_flow(
         if s.auth_error.is_empty() {
             s.auth_error = format!("Sign-in for '{name}' did not finish. Previous account settings were preserved.");
         }
+        let why = s.auth_error.clone();
+        s.push_toast("Sign-in did not finish", why, ToastKind::Bad);
     }
     refresh_accounts_and_quota(state);
 }
@@ -762,7 +793,7 @@ fn redact_rclone_output(text: &str) -> String {
         .join("\n")
 }
 
-pub fn disconnect_remote(state: AppHandle, raw_name: &str) {
+pub fn disconnect_remote(state: &AppHandle, raw_name: &str) -> Outcome {
     let name = sanitize_remote_name(raw_name);
     let rclone = state.lock().unwrap().rclone_path.clone();
     let _ = run_rclone_simple(&rclone, &["config".into(), "delete".into(), name.clone()]);
@@ -772,7 +803,12 @@ pub fn disconnect_remote(state: AppHandle, raw_name: &str) {
             .unwrap()
             .add_log("notice", format!("Disconnected Google Drive remote: {name}"));
     }
-    refresh_accounts_and_quota(state);
+    refresh_accounts_and_quota(state.clone());
+    if state.lock().unwrap().remotes.iter().any(|r| r.name == name) {
+        ("Still connected", format!("{name} could not be removed from this laptop."), ToastKind::Bad)
+    } else {
+        ("Disconnected", format!("{name} is no longer on this laptop. Files on Drive stay."), ToastKind::Ok)
+    }
 }
 
 // --- rclone control channel ---
@@ -836,7 +872,7 @@ pub fn start_sync(state: AppHandle, dry_run: bool, fresh: bool, user_initiated: 
             s.one_folder = None;
             s.sync.last_status = "Connect a Google Drive account first".into();
             s.add_log("notice", "Connect a Google Drive account in Accounts before starting sync.");
-            s.push_toast("Account needed", "Authorize your Custom OAuth account in Accounts first.", ToastKind::Bad);
+            s.push_toast("Account needed", "Press Sign in on the Account page first.", ToastKind::Bad);
             return;
         }
         // A dry run only looks: it must not release a copy the user paused.
@@ -984,6 +1020,18 @@ pub fn start_one_folder(state: AppHandle, local_path: &str) -> Result<(), String
     }
     start_sync(state, false, true, true);
     Ok(())
+}
+
+/// Pauses, and waits until nothing is being sent any more.
+pub fn pause_sync(state: &AppHandle) -> Outcome {
+    stop_sync(state);
+    for _ in 0..150 {
+        if !state.lock().unwrap().sync.running {
+            return ("Copy paused", "Stays paused until you press Resume.".into(), ToastKind::Ok);
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    ("Still stopping", "The last files are taking longer than usual to stop.".into(), ToastKind::Info)
 }
 
 pub fn stop_sync(state: &AppHandle) {
@@ -2702,7 +2750,7 @@ fn parse_and_append_rclone_log(s: &mut crate::state::SharedState, line: &LogLine
     if out_level == "error" && is_fatal_copy_fault(msg) {
         s.fatal_copy_fault = true;
         s.auth_error = format!(
-            "Google sign-in expired for {}. Press Re-authorize in Accounts, then Resume.",
+            "Google ended the sign-in for {}. Press Sign in on the Account page, then Resume.",
             s.config.remote
         );
     }
@@ -3328,7 +3376,9 @@ fn run_reupload(state: AppHandle, jobs: HashMap<String, Vec<String>>) {
         );
     }
     let msg = s.retry.status.clone();
-    s.add_log("info", msg);
+    s.add_log("info", msg.clone());
+    let all = s.retry.done >= s.retry.total;
+    s.push_toast("Uploaded again", msg, if all { ToastKind::Ok } else { ToastKind::Bad });
 }
 
 pub fn open_logs_folder(state: &AppHandle) {

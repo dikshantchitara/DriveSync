@@ -494,28 +494,51 @@ pub enum Btn {
 }
 
 pub fn button(ui: &mut Ui, p: &Palette, kind: Btn, icon: &str, text: &str) -> Response {
+    wait_button(ui, p, kind, icon, text, "", false)
+}
+
+/// A button for work that takes a moment. While `busy` it turns a ring, says `doing` and
+/// takes no clicks. It keeps one width, so nothing beside it jumps.
+pub fn wait_button(ui: &mut Ui, p: &Palette, kind: Btn, icon: &str, text: &str, doing: &str, busy: bool) -> Response {
     let (base, over, fg) = match kind {
         Btn::Go => (p.go, p.go_hover, p.go_ink),
         Btn::Plain => (p.raise, mix(p.raise, p.ink, 0.12), p.ink),
         Btn::Danger => (p.bad_fill, mix(p.bad_fill, p.bad_ink, 0.14), p.bad_ink),
     };
-    let label = ui.painter().layout_no_wrap(text.to_owned(), semibold(14.0), fg);
-    let icon_w = if icon.is_empty() { 0.0 } else { 24.0 };
-    let size = vec2(label.size().x + icon_w + 30.0, 38.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), text));
+    let measure = |s: &str| ui.painter().layout_no_wrap(s.to_owned(), semibold(14.0), fg);
+    let (idle, wait) = (measure(text), measure(doing));
+    let mark = |shown: bool| if shown { 24.0 } else { 0.0 };
+    let (idle_w, wait_w) = (idle.size().x + mark(!icon.is_empty()), wait.size().x + mark(!doing.is_empty()));
+    let size = vec2(idle_w.max(wait_w) + 30.0, 38.0);
+    let (rect, resp) = ui.allocate_exact_size(size, if busy { Sense::hover() } else { Sense::click() });
+    let (label, text) = if busy { (wait, doing) } else { (idle, text) };
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled() && !busy, text));
     if ui.is_rect_visible(rect) {
         let press = ui.ctx().animate_bool_with_time(resp.id.with("press"), resp.is_pointer_button_down_on(), ui.style().animation_time * 0.6);
         let r = rect.shrink(ease_out(press) * 2.0);
-        ui.painter().rect_filled(r, Rounding::same(9.0), mix(base, over, hover_t(ui, &resp)));
-        if !icon.is_empty() {
-            ui.painter().text(Pos2::new(rect.min.x + 14.0, rect.center().y), Align2::LEFT_CENTER, icon, icon_font(15.0), fg);
+        ui.painter().rect_filled(r, Rounding::same(9.0), mix(base, over, if busy { 0.0 } else { hover_t(ui, &resp) }));
+        let left = rect.center().x - if busy { wait_w } else { idle_w } / 2.0;
+        if busy {
+            turning_ring(ui, Pos2::new(left + 7.0, rect.center().y), 6.5, fg);
+        } else if !icon.is_empty() {
+            ui.painter().text(Pos2::new(left - 1.0, rect.center().y), Align2::LEFT_CENTER, icon, icon_font(15.0), fg);
         }
-        let at = Pos2::new(rect.min.x + 15.0 + icon_w, rect.center().y - label.size().y / 2.0);
+        let at = Pos2::new(left + mark(busy || !icon.is_empty()), rect.center().y - label.size().y / 2.0);
         ui.painter().galley(at, label, fg);
         focus_ring(ui, p, &resp, 9.0);
     }
     resp
+}
+
+/// Three quarters of a ring, turning while work goes on; still when motion is off.
+fn turning_ring(ui: &Ui, c: Pos2, r: f32, color: Color32) {
+    let mut from = 0.0;
+    if ui.style().animation_time > 0.0 {
+        from = (ui.input(|i| i.time) * 5.5 % std::f64::consts::TAU) as f32;
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
+    }
+    let points = (0..=20).map(|i| c + Vec2::angled(from + i as f32 / 20.0 * 4.7) * r).collect();
+    ui.painter().add(egui::Shape::line(points, Stroke::new(2.0_f32, color)));
 }
 
 /// A named thing with a cross to take it away. True when the cross is pressed.
