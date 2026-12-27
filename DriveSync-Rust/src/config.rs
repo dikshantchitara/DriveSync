@@ -182,6 +182,8 @@ pub struct AppConfig {
     pub pause_on_metered: bool,
     #[serde(default = "default_true")]
     pub keep_awake: bool,
+    /// When the account in use last signed in, as shown on the Account page.
+    pub signed_in_at: String,
     #[serde(default = "default_true")]
     pub verbose_skips: bool,
     pub watch_folders: bool,
@@ -224,6 +226,7 @@ impl Default for AppConfig {
             quiet_bwlimit_mb: 1,
             pause_on_metered: false,
             keep_awake: true,
+            signed_in_at: String::new(),
             verbose_skips: true,
             watch_folders: true,
             pipeline_folders: false,
@@ -744,10 +747,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("drivesync-client-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
-        let cfg = AppConfig { remote: "mine".into(), client_id: "id".into(), client_secret: "secret".into(), use_custom_client: true, ..Default::default() };
+        let cfg = AppConfig { remote: "mine".into(), client_id: "id".into(), client_secret: "secret".into(), use_custom_client: true, signed_in_at: "27 December at 20:04".into(), ..Default::default() };
         cfg.save(&path).unwrap();
         let back = AppConfig::load(&path);
         assert_eq!((back.remote.as_str(), back.client_id.as_str(), back.client_secret.as_str(), back.use_custom_client), ("mine", "id", "secret", true));
+        assert_eq!(back.signed_in_at, "27 December at 20:04");
         fs::remove_dir_all(&dir).unwrap();
     }
 

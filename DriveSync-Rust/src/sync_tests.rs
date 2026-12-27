@@ -223,3 +223,15 @@ fn the_app_and_rclone_leave_out_the_same_files() {
     assert_eq!(ours, theirs, "{}", String::from_utf8_lossy(&out.stderr));
     assert!(!theirs.iter().any(|f| f.starts_with("node_modules/")));
 }
+
+#[test]
+fn signing_in_again_does_not_wait_for_a_copy_of_the_same_client() {
+    let Some((st, _)) = setup("sign-in", &[], "") else { return };
+    let mut s = st.lock().unwrap();
+    s.remotes[0].client_id = "mine".into();
+    assert!(!s.copy_blocks_sign_in("fake", "another"), "nothing is being copied");
+    s.sync.running = true;
+    assert!(!s.copy_blocks_sign_in("fake", "mine"));
+    assert!(s.copy_blocks_sign_in("fake", "another"));
+    assert!(s.copy_blocks_sign_in("second", "mine"));
+}

@@ -552,6 +552,7 @@ pub fn select_remote(state: AppHandle, raw_name: &str) {
     {
         let mut s = state.lock().unwrap();
         s.config.remote = name.clone();
+        s.config.signed_in_at.clear();
         s.auth_error.clear();
         if let Some(flags) = conf_info.get(&name) {
             if !flags.client_id.is_empty() {
@@ -696,7 +697,13 @@ pub fn run_rclone_auth_flow(
             .unwrap_or(false);
 
     if authed_ok {
+        let hwnd = state.lock().unwrap().main_hwnd;
+        // The browser is in front, so the result would go unseen. Not under the lock: the
+        // window's own thread may be waiting for it.
+        crate::win::show_and_focus_hwnd(hwnd);
         let mut s = state.lock().unwrap();
+        s.request_focus = true;
+        s.config.signed_in_at = chrono::Local::now().format("%-d %B at %H:%M").to_string();
         s.active_auth_pid = None;
         s.pending_auth_url.clear();
         s.auth_error.clear();

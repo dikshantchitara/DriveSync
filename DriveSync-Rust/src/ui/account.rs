@@ -16,11 +16,6 @@ use std::thread;
 
 impl DriveSyncApp {
     pub(super) fn start_custom_oauth_auth(&mut self) {
-        let sync_running = self.state.lock().unwrap().sync.running;
-        if sync_running {
-            self.client_switch_status = "Pause the copy first, then sign in.".into();
-            return;
-        }
         let name = sanitize_remote_name(&self.draft_remote);
         let root_id = self.draft_root_id.trim().to_string();
         let draft_cid = self.draft_client_id.trim().to_string();
@@ -41,8 +36,13 @@ impl DriveSyncApp {
             if final_cid.is_empty() || final_csec.is_empty() {
                 let msg = "Follow the steps on this page first. They end with a file from Google that DriveSync needs to sign in.";
                 s.auth_error = msg.into();
-                
                 self.client_switch_status = msg.into();
+                return;
+            }
+            if s.copy_blocks_sign_in(&name, &final_cid) {
+                let msg = "The running copy uses another account or client. Press Pause, then Sign in.";
+                s.auth_error = msg.into();
+                s.push_toast("Pause the copy first", msg, ToastKind::Bad);
                 return;
             }
             s.config.remote = name.clone();
@@ -58,7 +58,8 @@ impl DriveSyncApp {
         self.draft_client_id = cid.clone();
         self.draft_client_secret.clear();
         self.auth_dirty = false;
-        self.client_switch_status = format!("Finish signing in to '{name}' in your browser.");
+        self.client_switch_status.clear();
+        self.toast("Opening Google in your browser", "Pick your account there and allow access.", ToastKind::Ok);
         let st = self.state.clone();
         thread::spawn(move || run_rclone_auth_flow(st, name, true, cid, csec, root_id));
     }
@@ -137,23 +138,25 @@ impl DriveSyncApp {
     }
 
     fn draw_current(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let (connected, active, own_client) = {
+        let (connected, active, own_client, signed_in_at) = {
             let s = self.state.lock().unwrap();
             let r = s.remotes.iter().find(|r| r.name.eq_ignore_ascii_case(&s.config.remote));
-            (s.is_connected(), s.config.remote.clone(), r.map(|r| r.has_custom_client).unwrap_or(false))
+            (s.is_connected(), s.config.remote.clone(), r.map(|r| r.has_custom_client).unwrap_or(false), s.config.signed_in_at.clone())
         };
+        let last = if signed_in_at.is_empty() { String::new() } else { format!(" Last signed in on {signed_in_at}.") };
         heading(ui, p, "Copying to");
         line(ui, if connected { &active } else { "No account yet" }, display(30.0), p.ink);
         note(
             ui,
             p,
             if !connected {
-                "Sign in once. DriveSync keeps the access on this laptop."
+                "Sign in once. DriveSync keeps the access on this laptop.".to_string()
             } else if own_client {
-                "Signed in with your own Google client."
+                format!("Connected. You stay signed in on this laptop.{last}")
             } else {
-                "Signed in with rclone's shared client, which stops working during 2026. Add your own below and sign in again."
-            },
+                "Signed in with rclone's shared client, which stops working during 2026. Add your own below and sign in again.".to_string()
+            }
+            .as_str(),
         );
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {

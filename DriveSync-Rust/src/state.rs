@@ -554,6 +554,13 @@ impl SharedState {
             .any(|r| r.name.eq_ignore_ascii_case(&self.config.remote) && r.has_token)
     }
 
+    /// A running copy keeps its client in memory but reads new tokens from rclone's file,
+    /// so a token made for another client would stop it. The same client is safe.
+    pub fn copy_blocks_sign_in(&self, name: &str, client_id: &str) -> bool {
+        let same = |r: &RemoteInfo| r.name.eq_ignore_ascii_case(name) && r.client_id == client_id;
+        self.sync.running && !(self.config.remote.eq_ignore_ascii_case(name) && self.remotes.iter().any(same))
+    }
+
     pub fn auto_start_blocked(&self) -> bool {
         if self.shutting_down || self.user_hold {
             return true;

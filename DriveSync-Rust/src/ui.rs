@@ -612,11 +612,8 @@ impl eframe::App for DriveSyncApp {
                         self.draft_client_id = cid.clone();
                         self.draft_client_secret.clear();
                         self.auth_dirty = false;
-                        let signed_in = {
+                        {
                             let mut s = self.state.lock().unwrap();
-                            let same = s.remotes.iter().any(|r| {
-                                r.has_token && r.client_id == cid && r.name.eq_ignore_ascii_case(&sanitize_remote_name(&self.draft_remote))
-                            });
                             s.config.remote = sanitize_remote_name(&self.draft_remote);
                             s.config.root_folder_id = self.draft_root_id.trim().to_string();
                             s.config.client_id = cid;
@@ -633,14 +630,9 @@ impl eframe::App for DriveSyncApp {
                             if let Some(ref w) = warn {
                                 s.add_log("notice", w.clone());
                             }
-                            same
-                        };
-                        // The file is only good for signing in, so that comes next by itself.
-                        if signed_in {
-                            self.toast("Already signed in", "This file is saved, and the account still works.", ToastKind::Ok);
-                        } else {
-                            self.start_custom_oauth_auth();
                         }
+                        // The file is only good for signing in, so that comes next by itself.
+                        self.start_custom_oauth_auth();
                         if let Some(w) = warn {
                             self.client_switch_status = format!("{} {w}", self.client_switch_status);
                         }
