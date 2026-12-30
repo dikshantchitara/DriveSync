@@ -3,6 +3,7 @@
 mod changes;
 mod config;
 mod fonts;
+mod install;
 mod ipc;
 mod library;
 mod logo;
@@ -57,26 +58,30 @@ fn start_telemetry_thread(state: AppHandle) {
         let online = is_network_online();
         let metered = online && is_metered_connection();
         refresh_mount_state(&state, false);
+        changes::measure(&state);
+        let busy;
 
         {
-            if let Ok(mut s) = state.lock() {
-                if s.shutting_down {
-                    break;
-                }
+            let mut s = state.lock().unwrap();
+            if s.shutting_down {
+                break;
+            }
+            {
                 s.app_ram_mb = app_ram;
                 s.rclone_ram_mb = rclone_ram;
                 s.network_online = online;
                 s.network_metered = metered;
                 s.toasts
                     .retain(|t| t.created.elapsed() < Duration::from_secs(6));
-                let busy = s.sync.running || s.changes.sending > 0 || !s.mount.pending.is_empty();
+                s.chart_speed();
+                busy = s.is_sending();
                 if awake != (busy && s.config.keep_awake) {
                     awake = !awake;
                     win::keep_awake(awake);
                 }
             }
         }
-        thread::sleep(Duration::from_secs(2));
+        thread::sleep(Duration::from_secs(if busy { 1 } else { 2 }));
     });
 }
 
@@ -86,6 +91,13 @@ fn main() {
     let minimized = args.iter().any(|a| a.eq_ignore_ascii_case("--minimized"));
     let sync_now = args.iter().any(|a| a.eq_ignore_ascii_case("--sync-now"));
     let preview_ui = args.iter().any(|a| a.eq_ignore_ascii_case("--preview-ui"));
+
+    if install::is_setup() {
+        return install::set_up();
+    }
+    if args.iter().any(|a| a.eq_ignore_ascii_case("--uninstall")) {
+        return install::uninstall();
+    }
 
     let _mutex_guard = if preview_ui {
         None

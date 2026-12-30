@@ -272,3 +272,65 @@ fn a_button_shows_its_work_and_always_says_what_came_of_it() {
     assert_eq!(s.toasts[0].title, "Storage checked");
     assert!(!s.quota_at.is_empty());
 }
+
+/// Every run used to read every file again, which kept the disk busy for minutes.
+#[test]
+fn unchanged_files_are_not_read_again() {
+    let Some((st, base)) = setup("reread", &["one"], "") else { return };
+    let run = |what: &str| {
+        start_sync(st.clone(), false, true, true);
+        wait_for(&st, 30, what, |s| !s.sync.running && s.sync.last_completed);
+        st.lock().unwrap().sync.uploaded_listed
+    };
+    assert_eq!(run("first copy"), 1);
+    let file = base.join("one").join("note.txt");
+    let date = fs::metadata(&file).unwrap().modified().unwrap();
+    let write = |text: &str, date| {
+        fs::write(&file, text).unwrap();
+        fs::File::options().write(true).open(&file).unwrap().set_modified(date).unwrap();
+    };
+    // Same size and date: only somebody who reads it can tell, and the folder watcher does.
+    write("eno", date);
+    assert_eq!(run("second copy"), 0, "the file was read again");
+    write("two", date + Duration::from_secs(5));
+    assert_eq!(run("third copy"), 1, "a new date must be noticed");
+    assert_eq!(fs::read_to_string(root().join("remote/reread/one/note.txt")).unwrap(), "two");
+}
+
+/// Needs WinFsp and the free letter T, so it only runs when asked for.
+#[test]
+#[ignore]
+fn a_file_pasted_into_the_letter_draws_the_chart() {
+    use crate::{library, rclone};
+    let Some((st, base)) = setup("paste", &[], "") else { return };
+    rclone::init_rc_password(&base.join("logs"));
+    let port = rclone::free_rc_port();
+    let mut args = library::mount_args("fake:", "T", &base.join("vfs-cache"), &base.join("logs/mount.log"));
+    args.extend(rclone::rc_args(port));
+    args.extend(["--bwlimit".into(), "2M".into()]);
+    let exe = st.lock().unwrap().rclone_path.clone();
+    let mut mount = rclone::spawn_no_window(&exe, &args, Some(&base)).unwrap();
+    {
+        let mut s = st.lock().unwrap();
+        (s.mount.pid, s.mount.rc_port, s.mount.letter) = (Some(mount.id()), Some(port), "T".into());
+    }
+    let t = Instant::now();
+    while !Path::new("T:\\").exists() && t.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(100));
+    }
+    fs::write("T:\\film.bin", vec![7u8; 12 << 20]).unwrap();
+    let mut chart = Vec::new();
+    for _ in 0..20 {
+        library::refresh_mount_state(&st, false);
+        let mut s = st.lock().unwrap();
+        s.chart_speed();
+        chart = s.sync.speed_history.clone();
+        println!("{:>6.0} KB/s, {} waiting", s.upload_speed() / 1024.0, s.mount.pending.len());
+        drop(s);
+        thread::sleep(Duration::from_secs(1));
+    }
+    mount.kill().unwrap();
+    let top = chart.iter().copied().fold(0.0, f64::max) / 1024.0;
+    assert!((1200.0..3500.0).contains(&top), "2 MB/s went over the line, the chart shows {top} KB/s");
+    assert_eq!(chart.last(), Some(&0.0), "it ends at zero");
+}

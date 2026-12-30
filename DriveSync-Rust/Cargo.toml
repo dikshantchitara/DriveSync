@@ -1,6 +1,6 @@
 [package]
 name = "drivesync"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 authors = ["Dikshant Chitara (~DC27) <dikshantchitara00@gmail.com>"]
 description = "Safe, one-way Google Drive backup desktop console written in pure Rust"
@@ -37,6 +37,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Controls",
     "Win32_UI_Shell",

@@ -17,7 +17,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    RegCloseKey, RegDeleteTreeW, RegDeleteValueW, RegSetKeyValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
@@ -187,6 +187,15 @@ pub fn current_ram_mb() -> f64 {
 }
 
 /// Hands memory this window is not using back to Windows, for when it goes to the tray.
+pub fn free_ram_mb() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    unsafe {
+        let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        if GlobalMemoryStatusEx(&mut m) == 0 { 4096 } else { m.ullAvailPhys / (1024 * 1024) }
+    }
+}
+
 pub fn trim_memory() {
     unsafe {
         windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet(GetCurrentProcess());
@@ -387,6 +396,12 @@ pub fn is_autostart_enabled() -> bool {
 }
 
 pub fn set_autostart(enabled: bool) {
+    if let Ok(exe) = std::env::current_exe() {
+        set_autostart_for(enabled, &exe);
+    }
+}
+
+pub fn set_autostart_for(enabled: bool, exe: &Path) {
     let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
     let val_name = to_wide("DriveSync");
     unsafe {
@@ -395,19 +410,9 @@ pub fn set_autostart(enabled: bool) {
             return;
         }
         if enabled {
-            if let Ok(exe) = std::env::current_exe() {
-                let cmd = format!("\"{}\" --minimized", exe.display());
-                let wide_val = to_wide(&cmd);
-                let byte_len = (wide_val.len() * 2) as u32;
-                let _ = RegSetValueExW(
-                    hkey,
-                    val_name.as_ptr(),
-                    0,
-                    REG_SZ,
-                    wide_val.as_ptr() as *const u8,
-                    byte_len,
-                );
-            }
+            let wide_val = to_wide(&format!("\"{}\" --minimized", exe.display()));
+            let byte_len = (wide_val.len() * 2) as u32;
+            let _ = RegSetValueExW(hkey, val_name.as_ptr(), 0, REG_SZ, wide_val.as_ptr() as *const u8, byte_len);
         } else {
             let _ = RegDeleteValueW(hkey, val_name.as_ptr());
         }
@@ -415,41 +420,86 @@ pub fn set_autostart(enabled: bool) {
     }
 }
 
-pub fn create_desktop_shortcut() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve exe path: {e}"))?;
-    let exe_dir = exe
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let exe_str = exe.to_string_lossy().replace('\'', "''");
-    let dir_str = exe_dir.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "$desktop = [Environment]::GetFolderPath('Desktop'); \
-         $lnk = Join-Path $desktop 'DriveSync.lnk'; \
-         $ws = New-Object -ComObject WScript.Shell; \
-         $sc = $ws.CreateShortcut($lnk); \
-         $sc.TargetPath = '{exe_str}'; \
-         $sc.WorkingDirectory = '{dir_str}'; \
-         $sc.IconLocation = '{exe_str},0'; \
-         $sc.Description = 'DriveSync - One-Way Google Drive Backup'; \
-         $sc.Save(); \
-         Write-Output $lnk"
-    );
+const SHORTCUTS: &str = "$all = 'Desktop', 'Programs' | % { Join-Path ([Environment]::GetFolderPath($_)) 'DriveSync.lnk' }; \
+     $ws = New-Object -ComObject WScript.Shell; ";
+
+/// Runs a script on `$all`, the shortcuts on the desktop and in the start menu.
+fn with_shortcuts(script: &str) -> Result<String, String> {
     let out = Command::new("powershell.exe")
         .creation_flags(CREATE_NO_WINDOW)
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &format!("$ErrorActionPreference = 'Stop'; {SHORTCUTS}{script}")])
         .output()
         .map_err(|e| format!("Failed to run PowerShell: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if err.is_empty() {
-            "Shortcut creation failed.".into()
-        } else {
-            err
-        });
+    let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+    match (out.status.success(), text(&out.stderr)) {
+        (true, _) => Ok(text(&out.stdout)),
+        (false, e) if e.is_empty() => Err("Shortcut creation failed.".into()),
+        (false, e) => Err(e),
     }
-    let path_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    Ok(PathBuf::from(path_str))
+}
+
+/// Returns the one on the desktop.
+pub fn create_shortcuts(exe: &Path) -> Result<PathBuf, String> {
+    let quoted = |p: &Path| p.to_string_lossy().replace('\'', "''");
+    let (exe, dir) = (quoted(exe), quoted(exe.parent().unwrap_or(exe)));
+    with_shortcuts(&format!(
+        "foreach ($lnk in $all) {{ $sc = $ws.CreateShortcut($lnk); $sc.TargetPath = '{exe}'; \
+         $sc.WorkingDirectory = '{dir}'; $sc.IconLocation = '{exe},0'; \
+         $sc.Description = 'DriveSync - One-Way Google Drive Backup'; $sc.Save() }}; $all[0]"
+    ))
+    .map(PathBuf::from)
+}
+
+/// The exe that a shortcut on this PC opens.
+pub fn shortcut_target() -> Option<PathBuf> {
+    let found = with_shortcuts("$all | ? { Test-Path $_ } | select -First 1 | % { $ws.CreateShortcut($_).TargetPath }").ok()?;
+    (!found.is_empty()).then(|| found.into())
+}
+
+pub fn remove_shortcuts() {
+    let _ = with_shortcuts("$all | ? { Test-Path $_ } | Remove-Item");
+}
+
+/// Writes a text below the current user's part of the registry, and makes the key if needed.
+pub fn write_user_text(key: &str, name: &str, text: &str) {
+    let value = to_wide(text);
+    unsafe {
+        RegSetKeyValueW(HKEY_CURRENT_USER, to_wide(key).as_ptr(), to_wide(name).as_ptr(), REG_SZ, value.as_ptr().cast(), (value.len() * 2) as u32);
+    }
+}
+
+pub fn delete_user_key(key: &str) {
+    unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, to_wide(key).as_ptr()) };
+}
+
+/// The running programs with this file name, and where each one is.
+pub fn process_paths(name: &str) -> Vec<(u32, PathBuf)> {
+    use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
+    let mut out = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == -1isize as HANDLE {
+            return out;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snap, &mut entry);
+        while more != 0 {
+            if from_wide(&entry.szExeFile).eq_ignore_ascii_case(name) {
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
+                if !h.is_null() {
+                    let (mut path, mut len) = ([0u16; 1024], 1024u32);
+                    if QueryFullProcessImageNameW(h, 0, path.as_mut_ptr(), &mut len) != 0 {
+                        out.push((entry.th32ProcessID, from_wide(&path).into()));
+                    }
+                    CloseHandle(h);
+                }
+            }
+            more = Process32NextW(snap, &mut entry);
+        }
+        CloseHandle(snap);
+    }
+    out
 }
 
 const TASK_NAME: &str = "DriveSync_Hourly";

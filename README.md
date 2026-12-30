@@ -28,16 +28,18 @@ DriveSync copies folders from a Windows laptop to Google Drive, one way. It is a
    - Uses [`exclude.txt`](exclude.txt) rules (`node_modules/**`, `.venv*/**`, `.git/**`, etc.), matched at every depth and whatever the capitals, one tick for all code caches, and a pre-upload **Preview** scan showing file counts, largest subfolders, and busiest subfolders.
 
 5. **An edited file stayed old on Drive until the next full copy**
-   - With **Send changes as they happen**, a saved file replaces its copy on Drive a few seconds later. Contents are compared, so an edit that keeps the size and date still counts. Edits made while DriveSync was closed are found at the next start.
+   - With **Send changes as they happen**, a saved file replaces its copy on Drive a few seconds later. Contents are compared, so an edit that keeps the size and date still counts. A full copy remembers the checksum of each file for a week, so it does not read files again whose size and date are the same. Edits made while DriveSync was closed are found at the next start.
 
 6. **Files pasted into the drive letter seemed stuck**
-   - Every file still on its way from the drive letter is listed with its progress. DriveSync asks before turning the letter off while files are unsent, and closing the app leaves those uploads running.
+   - Every file still on its way from the drive letter is listed with its progress, and counts in the speed and its chart, like edited files and folder copies. DriveSync asks before turning the letter off while files are unsent, and closing the app leaves those uploads running.
 
 ---
 
 ## Sharing it
 
-`DriveSync.exe` is the only file needed. It carries `rclone` and unpacks it at the first start, and it holds no account, client or setting of the person who built it. Its files go to `%LOCALAPPDATA%\DriveSync`.
+`DriveSync-Setup.exe` installs DriveSync for the current user, with shortcuts in the start menu and on the desktop and an entry under **Installed apps**. A copy that is already used is updated where it is, with its settings. `DriveSync.exe` is the same program without installing it.
+
+Either file is all that is needed. It carries `rclone` and unpacks it at the first start, and it holds no account, client or setting of the person who built it. Its files go to `%LOCALAPPDATA%\DriveSync`.
 
 - **Signing in:** each person makes their own Google client once. The **Account** page shows the steps. `rclone`'s public client stops working during 2026, so it cannot be used instead.
 - **Drive letter (optional):** needs the WinFsp driver. **Set up** on that page installs it. Copying works without it.
@@ -56,6 +58,7 @@ DriveSync copies folders from a Windows laptop to Google Drive, one way. It is a
 - `Ctrl+K` finds any page or action. There is a night and a day look. Motion follows the Windows animation setting.
 
 ### Command-Line Flags
+- `--uninstall` — Remove the installed app. Settings and files stay.
 - `--headless` — Start the background host & tray without opening the GUI window.
 - `--minimized` — Start minimized in the system tray.
 - `--sync-now` — Trigger a sync immediately (or signal the running instance).
@@ -80,6 +83,7 @@ DriveSync copies folders from a Windows laptop to Google Drive, one way. It is a
 This runs `cargo test`, compiles `target\release\DriveSync.exe`, and outputs:
 ```text
 dist\DriveSync.exe
+dist\DriveSync-Setup.exe
 ```
 
 ---
@@ -93,6 +97,7 @@ dist\DriveSync.exe
 │   ├── main.rs          # Entry point, CLI flags, mutex, startup orchestration
 │   ├── config.rs        # Portable paths, config.json compatibility, exclude rules
 │   ├── state.rs         # Shared state, checkpoints, history, summary, logs
+│   ├── install.rs       # Installs, updates and removes the app
 │   ├── win.rs           # Window frame colours, metered network, processes, registry, tasks
 │   ├── logo.rs          # Custom geometric DriveSync vector & raster logo
 │   ├── tray.rs          # Native Windows system tray icon & context menu

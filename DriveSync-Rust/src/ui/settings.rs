@@ -2,7 +2,7 @@ use super::DriveSyncApp;
 use crate::config::{buffer_mb_for, effective_chunk_mb};
 use crate::state::ToastKind;
 use crate::theme::{button, heading, icon, note, pair, panel, segments, setting, switch, Btn, Palette, ThemeKind};
-use crate::win::create_desktop_shortcut;
+use crate::win::create_shortcuts;
 use eframe::egui;
 use egui::DragValue;
 
@@ -152,7 +152,7 @@ impl DriveSyncApp {
         });
         setting(ui, p, "Desktop shortcut", "", |ui| {
             if button(ui, p, Btn::Plain, icon::ADD, "Create").clicked() {
-                match create_desktop_shortcut() {
+                match std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| create_shortcuts(&exe)) {
                     Ok(path) => self.toast("Shortcut created", path.to_string_lossy(), ToastKind::Ok),
                     Err(e) => self.toast("No shortcut created", e, ToastKind::Bad),
                 }

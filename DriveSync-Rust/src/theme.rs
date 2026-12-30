@@ -934,7 +934,7 @@ fn thread_row(ui: &mut Ui, p: &Palette, name: &str, share: Option<f32>, detail: 
     resp.on_hover_text(name);
 }
 
-/// Upload speed over this run, newest on the right.
+/// The last minute of upload speed, newest on the right.
 pub fn speed_chart(ui: &mut Ui, p: &Palette, history: &[f64], height: f32) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let painter = ui.painter_at(rect.expand(6.0));

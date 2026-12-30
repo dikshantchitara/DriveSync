@@ -1,6 +1,6 @@
 use crate::config::{compare_arg, is_excluded_rel, load_exclude_patterns};
 use crate::rclone::{
-    drain_pipes, free_rc_port, query_rc_stats, rc_args, rc_port_of, run_rclone_exit,
+    current_speed_of, drain_pipes, free_rc_port, query_rc_stats, rc_args, rc_port_of, run_rclone_exit,
     spawn_no_window, trim_err,
 };
 use crate::state::{AppHandle, DriveBrowserItem, PendingUpload, PreviewSnapshot, ToastKind};
@@ -502,7 +502,7 @@ pub fn refresh_mount_state(state: &AppHandle, force_scan: bool) {
         let mut s = state.lock().unwrap();
         if s.preview_ui {
             // Shows what the cache holds, but never adopts or stops a real mount.
-            s.mount.pending = pending_uploads(&s.paths.vfs_cache_dir, None);
+            s.mount.pending = pending_uploads(&s.paths.vfs_cache_dir);
             return;
         }
         s.mount.winfsp_installed = has_winfsp;
@@ -518,10 +518,21 @@ pub fn refresh_mount_state(state: &AppHandle, force_scan: bool) {
     if let Some(pid) = current_pid {
         if crate::win::is_pid_alive(pid) {
             let cache_bytes = folder_bytes(&cache_dir);
-            let pending = pending_uploads(&cache_dir, rc_port);
+            let mut pending = pending_uploads(&cache_dir);
+            let was_sending = !state.lock().unwrap().mount.pending.is_empty();
+            let stats = if was_sending || !pending.is_empty() { rc_port.and_then(query_rc_stats) } else { None };
+            let total = stats.as_ref().map(|s| add_progress(&mut pending, s));
             let mut s = state.lock().unwrap();
             s.mount.running = true;
             s.mount.cache_bytes = cache_bytes;
+            // Reading a file from the letter counts in rclone's total too, so only what the waiting
+            // files lost is taken, and never more than went over the line: a file can be deleted.
+            let sent = match (s.mount.rc_total, total) {
+                (Some(old), Some(new)) => sent_between(&s.mount.pending, &pending).min((new - old).max(0)),
+                _ => 0,
+            };
+            s.mount.rc_total = total;
+            s.mount.meter.add(sent);
             let (before, now) = (s.mount.pending.len(), pending.len());
             s.mount.pending = pending;
             if before > 0 && now == 0 {
@@ -574,7 +585,7 @@ pub fn refresh_mount_state(state: &AppHandle, force_scan: bool) {
     }
 
     let cache_bytes = folder_bytes(&cache_dir);
-    let pending = pending_uploads(&cache_dir, None);
+    let pending = pending_uploads(&cache_dir);
     let mut s = state.lock().unwrap();
     s.mount.pending = pending;
     s.mount.running = false;
@@ -597,33 +608,42 @@ pub fn pending_note(m: &crate::state::MountState) -> String {
 }
 
 /// Files written to the drive letter that Drive does not have yet. rclone's own cache
-/// records are the authority; a mount we can talk to adds live progress.
-fn pending_uploads(cache_dir: &Path, rc_port: Option<u16>) -> Vec<PendingUpload> {
+/// records are the authority; `add_progress` adds what a running mount knows.
+fn pending_uploads(cache_dir: &Path) -> Vec<PendingUpload> {
     let mut out = Vec::new();
-    collect_unsent(&cache_dir.join("vfsMeta"), &mut out);
-    if out.is_empty() {
-        return out;
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    let stats = rc_port.and_then(query_rc_stats);
-    let live = stats.as_ref().and_then(|s| s.get("transferring")).and_then(|t| t.as_array());
-    for t in live.into_iter().flatten() {
-        let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let leaf = name.rsplit('/').next().unwrap_or(name);
-        let size = t.get("size").and_then(|v| v.as_i64()).unwrap_or(0);
-        if let Some(p) = out.iter_mut().find(|p| p.name == leaf && p.size == size) {
-            p.bytes = t.get("bytes").and_then(|v| v.as_i64()).unwrap_or(0);
-            p.speed = t.get("speed").and_then(|v| v.as_f64()).unwrap_or(0.0);
-        }
-    }
+    collect_unsent(&cache_dir.join("vfsMeta"), "", &mut out);
+    out.sort_by(|a, b| a.path.cmp(&b.path));
     out
 }
 
-fn collect_unsent(dir: &Path, out: &mut Vec<PendingUpload>) {
+/// Returns all bytes that the mount has moved since it started.
+fn add_progress(pending: &mut [PendingUpload], stats: &serde_json::Value) -> i64 {
+    for t in stats.get("transferring").and_then(|t| t.as_array()).into_iter().flatten() {
+        let name = t.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let size = t.get("size").and_then(|v| v.as_i64()).unwrap_or(0);
+        // The cache puts the name of the remote, and the mounted folder, in front.
+        let same = |p: &str| p.strip_suffix(name).is_some_and(|rest| rest.is_empty() || rest.ends_with('/'));
+        if let Some(p) = pending.iter_mut().find(|p| p.size == size && same(&p.path)) {
+            p.bytes = t.get("bytes").and_then(|v| v.as_i64()).unwrap_or(0);
+            p.speed = current_speed_of(t);
+        }
+    }
+    stats.get("bytes").and_then(|v| v.as_i64()).unwrap_or(0)
+}
+
+/// What the files in `before` have sent since then. One that is gone from the list has arrived.
+fn sent_between(before: &[PendingUpload], now: &[PendingUpload]) -> i64 {
+    let done: std::collections::HashMap<&str, i64> = now.iter().map(|p| (p.path.as_str(), p.bytes)).collect();
+    before.iter().map(|p| (done.get(p.path.as_str()).copied().unwrap_or(p.size) - p.bytes).max(0)).sum()
+}
+
+fn collect_unsent(dir: &Path, inside: &str, out: &mut Vec<PendingUpload>) {
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = if inside.is_empty() { name.clone() } else { format!("{inside}/{name}") };
         if path.is_dir() {
-            collect_unsent(&path, out);
+            collect_unsent(&path, &rel, out);
             continue;
         }
         let meta = fs::read(&path)
@@ -631,7 +651,8 @@ fn collect_unsent(dir: &Path, out: &mut Vec<PendingUpload>) {
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
         if let Some(m) = meta.filter(|m| m.get("Dirty").and_then(|d| d.as_bool()) == Some(true)) {
             out.push(PendingUpload {
-                name: entry.file_name().to_string_lossy().into_owned(),
+                name,
+                path: rel,
                 size: m.get("Size").and_then(|v| v.as_i64()).unwrap_or(0),
                 ..Default::default()
             });
@@ -691,7 +712,7 @@ pub fn try_auto_mount_on_launch(state: AppHandle) {
 
 /// rclone names its cache folder after the `--drive-*` flags in use. Adding or changing
 /// one opens an empty cache, and files still waiting in the old one are never sent.
-fn mount_args(source: &str, letter: &str, cache_dir: &Path, log_file: &Path) -> Vec<String> {
+pub fn mount_args(source: &str, letter: &str, cache_dir: &Path, log_file: &Path) -> Vec<String> {
     let mut args: Vec<String> = ["mount", source, &format!("{letter}:")].map(String::from).to_vec();
     args.extend(["--vfs-cache-mode", "writes", "--vfs-write-back", "5s", "--drive-use-trash", "--dir-cache-time", "30s"].map(String::from));
     // Drive takes each file over one connection: several at once fill the line.
@@ -853,7 +874,7 @@ pub fn clear_vfs_cache(state: &AppHandle) -> Result<(), String> {
         }
         s.paths.vfs_cache_dir.clone()
     };
-    let unsent = pending_uploads(&cache_dir, None).len();
+    let unsent = pending_uploads(&cache_dir).len();
     if unsent > 0 {
         return Err(format!(
             "{unsent} file(s) in this cache are not on Drive yet, and this may be the only copy. Turn the drive letter on and let them finish first."
@@ -903,9 +924,26 @@ mod tests {
         fs::create_dir_all(&meta).unwrap();
         fs::write(meta.join("sent.mkv"), r#"{"Size":10,"Dirty":false}"#).unwrap();
         fs::write(meta.join("waiting.mkv"), r#"{"Size":42,"Dirty":true}"#).unwrap();
-        let got = pending_uploads(&dir, None);
+        let got = pending_uploads(&dir);
         assert_eq!(got.len(), 1);
         assert_eq!((got[0].name.as_str(), got[0].size), ("waiting.mkv", 42));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pasted_files_count_as_sent_until_the_last_one_arrives() {
+        let file = |path: &str, size| PendingUpload { path: path.into(), size, ..Default::default() };
+        let stats = |bytes: i64| serde_json::json!({"bytes": bytes, "transferring": [
+            {"name": "b/film.mkv", "size": 100, "bytes": bytes, "speed": 1.0, "speedAvg": 7.0},
+            {"name": "watched.mkv", "size": 900, "bytes": 500}]});
+        // The same name and size twice: only the one in folder b is on its way.
+        let mut first = vec![file("gdrive2{x}/a/film.mkv", 100), file("gdrive2{x}/b/film.mkv", 100)];
+        assert_eq!(add_progress(&mut first, &stats(40)), 40);
+        assert_eq!((first[0].bytes, first[1].bytes, first[1].speed), (0, 40, 7.0));
+        let mut then = first.clone();
+        add_progress(&mut then, &stats(70));
+        assert_eq!(sent_between(&first, &then), 30);
+        assert_eq!(sent_between(&then, &then[..1]), 30, "the rest of a file that arrived");
+        assert_eq!(sent_between(&[], &then), 0);
     }
 }

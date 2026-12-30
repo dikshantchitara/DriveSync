@@ -1,8 +1,8 @@
 //! Sends edited files on their own, seconds after they are saved. A full copy compares
 //! every file in every folder; an edit only needs the files that changed.
 use crate::config::{is_excluded_rel, load_exclude_patterns, FolderMapping};
-use crate::rclone::{changed_files_args, note_sent_files, spawn_no_window, start_sync, trim_err};
-use crate::state::{AppHandle, SharedState, ToastKind};
+use crate::rclone::{changed_files_args, free_rc_port, note_sent_files, query_rc_stats, rc_args, spawn_no_window, start_sync, trim_err};
+use crate::state::{AppHandle, Meter, SharedState, ToastKind};
 use crate::win::{is_metered_connection, is_network_online};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -30,6 +30,9 @@ pub struct Changes {
     /// Files being sent right now.
     pub sending: usize,
     pub pid: Option<u32>,
+    /// Where the rclone that sends them can be asked, and the bytes it told last.
+    pub rc: Option<(u16, i64)>,
+    pub meter: Meter,
     /// Newest last: when, and what was sent.
     pub sent: Vec<(String, String)>,
 }
@@ -123,6 +126,18 @@ fn remember(state: &AppHandle, fm: &FolderMapping, what: Edited) {
             break;
         }
     });
+}
+
+/// Asks how much of the edited files has gone up, for the speed.
+pub fn measure(state: &AppHandle) {
+    let rc = state.lock().unwrap().changes.rc;
+    let total = rc.and_then(|(port, _)| query_rc_stats(port)?.get("bytes")?.as_i64());
+    let c = &mut state.lock().unwrap().changes;
+    let sent = match (&mut c.rc, rc, total) {
+        (Some((port, told)), Some((asked, _)), Some(total)) if *port == asked => total - std::mem::replace(told, total),
+        _ => 0,
+    };
+    c.meter.add(sent);
 }
 
 /// Finds files edited while DriveSync was closed, by their dates.
@@ -282,11 +297,16 @@ fn send(state: &AppHandle, jobs: Jobs) {
             continue;
         }
         let names: Vec<&str> = there.iter().map(String::as_str).collect();
-        let result = fs::write(&list, names.join("\n"))
-            .and_then(|_| spawn_no_window(&rclone, &changed_files_args(&cfg, &fm, &list, there.len()), Some(&base)));
+        let port = free_rc_port();
+        let mut args = changed_files_args(&cfg, &fm, &list, there.len());
+        args.extend(rc_args(port));
+        let result = fs::write(&list, names.join("\n")).and_then(|_| spawn_no_window(&rclone, &args, Some(&base)));
         let (code, log) = match result {
             Ok(mut child) => {
-                state.lock().unwrap().changes.pid = Some(child.id());
+                {
+                    let c = &mut state.lock().unwrap().changes;
+                    (c.pid, c.rc) = (Some(child.id()), Some((port, 0)));
+                }
                 let mut log = String::new();
                 if let Some(mut e) = child.stderr.take() {
                     let _ = e.read_to_string(&mut log);
@@ -296,7 +316,7 @@ fn send(state: &AppHandle, jobs: Jobs) {
             Err(e) => (-1, e.to_string()),
         };
         let mut s = state.lock().unwrap();
-        s.changes.pid = None;
+        (s.changes.pid, s.changes.rc) = (None, None);
         let sent = note_sent_files(&mut s, &log, &fm.local_path);
         let at = chrono::Local::now().format("%H:%M").to_string();
         s.changes.sent.extend(sent.into_iter().map(|n| (at.clone(), n)));

@@ -408,6 +408,8 @@ pub(super) fn status_line(s: &SharedState) -> (&'static str, String) {
         "Comparing with Google Drive"
     } else if s.changes.sending > 0 {
         "Sending what you edited"
+    } else if s.mount.running && !s.mount.pending.is_empty() {
+        "Sending what you pasted"
     } else if !stopped_why(s).is_empty() {
         "Copying stopped"
     } else if paused {
@@ -428,6 +430,8 @@ pub(super) fn status_line(s: &SharedState) -> (&'static str, String) {
         format!("Folder {} of {total}.{left}", (y.folder_index + 1).min(total))
     } else if s.changes.sending > 0 {
         format!("{} going to Drive on their own, without a full copy.", theme::count(s.changes.sending, "file"))
+    } else if s.mount.running && !s.mount.pending.is_empty() {
+        format!("{} from {}: going to Drive.", theme::count(s.mount.pending.len(), "file"), s.mount.letter)
     } else if paused {
         "Finished folders stay finished. Press Resume to carry on.".into()
     } else if y.summary_ready && !y.summary_text.is_empty() {

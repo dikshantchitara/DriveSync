@@ -163,6 +163,8 @@ impl TrayController {
                     pct,
                     crate::config::format_bytes_short(spd)
                 )
+            } else if s.is_sending() {
+                format!("DriveSync: sending ({}/s)", crate::config::format_bytes_short(s.upload_speed()))
             } else if s.sync.waiting_network {
                 "DriveSync: Waiting for network".into()
             } else if s.checkpoint.resumable || s.user_hold {

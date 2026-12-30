@@ -344,13 +344,17 @@ pub fn buffer_mb_for(transfers: i32) -> i32 {
 
 /// Each in-flight Drive upload keeps one chunk in memory. Together they stay under 1 GB.
 pub fn effective_chunk_mb(transfers: i32, requested_mb: i32) -> i32 {
+    chunk_within(transfers, requested_mb, 1024)
+}
+
+pub fn chunk_within(transfers: i32, requested_mb: i32, memory_mb: i64) -> i32 {
     let req = requested_mb.clamp(8, 256);
     let mut chunk = 8;
     while chunk * 2 <= req {
         chunk *= 2;
     }
     let t = transfers.max(1) as i64;
-    while t * (chunk as i64) > 1024 && chunk > 8 {
+    while t * (chunk as i64) > memory_mb && chunk > 8 {
         chunk /= 2;
     }
     chunk
@@ -697,6 +701,8 @@ mod tests {
         assert_eq!(effective_chunk_mb(24, 128), 32);
         assert_eq!(effective_chunk_mb(48, 128), 16);
         assert_eq!(effective_chunk_mb(64, 256), 16);
+        assert_eq!(chunk_within(12, 64, 1024), 64);
+        assert_eq!(chunk_within(12, 64, 400), 32);
     }
 
     #[test]

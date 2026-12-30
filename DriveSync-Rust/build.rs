@@ -52,8 +52,8 @@ fn main() {
     let rc_content = format!(
         "1 ICON \"drivesync.ico\"\n\
          1 VERSIONINFO\n\
-         FILEVERSION 2,0,0,0\n\
-         PRODUCTVERSION 2,0,0,0\n\
+         FILEVERSION 2,1,0,0\n\
+         PRODUCTVERSION 2,1,0,0\n\
          BEGIN\n\
            BLOCK \"StringFileInfo\"\n\
            BEGIN\n\
@@ -62,11 +62,11 @@ fn main() {
                VALUE \"CompanyName\", \"~DC27 (Dikshant Chitara)\"\n\
                VALUE \"FileDescription\", \"DriveSync - One-Way Google Drive Backup (Rust)\"\n\
                VALUE \"LegalCopyright\", \"Copyright (c) 2026 DC27 (Dikshant Chitara). Free to use. Not to be copied, changed or sold.\"\n\
-               VALUE \"FileVersion\", \"2.0.0.0\"\n\
+               VALUE \"FileVersion\", \"2.1.0.0\"\n\
                VALUE \"InternalName\", \"DriveSync\"\n\
                VALUE \"OriginalFilename\", \"DriveSync.exe\"\n\
                VALUE \"ProductName\", \"DriveSync\"\n\
-               VALUE \"ProductVersion\", \"2.0.0.0\"\n\
+               VALUE \"ProductVersion\", \"2.1.0.0\"\n\
              END\n\
            END\n\
            BLOCK \"VarFileInfo\"\n\

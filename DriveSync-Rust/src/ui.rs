@@ -674,7 +674,7 @@ impl eframe::App for DriveSyncApp {
             self.palette_index = 0;
         }
 
-        let (theme_str, request_focus, sync_running) = {
+        let (theme_str, request_focus, sync_running, sending) = {
             let state_arc = self.state.clone();
             let mut s = state_arc.lock().unwrap();
             let focus = s.request_focus;
@@ -684,6 +684,7 @@ impl eframe::App for DriveSyncApp {
                 s.config.theme.clone(),
                 focus,
                 s.sync.running,
+                s.is_sending(),
             )
         };
 
@@ -697,7 +698,7 @@ impl eframe::App for DriveSyncApp {
 
         // The direction marks only drift while someone is looking at them.
         let flowing = self.motion && sync_running && self.tab == Tab::Dashboard && ctx.input(|i| i.focused);
-        let wait = if flowing { 50 } else if sync_running { 450 } else { 1000 };
+        let wait = if flowing { 50 } else if sending { 450 } else { 1000 };
         ctx.request_repaint_after(Duration::from_millis(wait));
 
         egui::SidePanel::left("rail")
@@ -825,7 +826,7 @@ impl DriveSyncApp {
             (
                 title,
                 detail,
-                if s.sync.running && s.sync.uploading_now > 0 { s.sync.current_speed } else { 0.0 },
+                s.upload_speed(),
                 s.sync.running,
                 s.checkpoint.resumable && !s.sync.running,
                 !s.checkpoint.failed_files.is_empty() || !s.sync.failed_files.is_empty(),

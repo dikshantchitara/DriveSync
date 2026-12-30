@@ -1,5 +1,5 @@
 use crate::config::{
-    buffer_mb_for, compare_arg, compare_label, effective_chunk_mb, format_bytes_short,
+    buffer_mb_for, chunk_within, compare_arg, compare_label, effective_chunk_mb, format_bytes_short,
     is_excluded_rel, load_exclude_patterns, order_by_arg, sanitize_remote_name, AppConfig,
     FolderMapping,
 };
@@ -1223,10 +1223,6 @@ fn watch_adopted_rclone(state: AppHandle, pid: u32, port: u16) {
             s.sync.uploading_now = tr.len();
             s.sync.transferring = tr;
             s.sync.checking = chk;
-            s.sync.speed_history.push(cur);
-            if s.sync.speed_history.len() > 60 {
-                s.sync.speed_history.remove(0);
-            }
         }
         thread::sleep(Duration::from_millis(900));
     }
@@ -1252,6 +1248,19 @@ fn watch_adopted_rclone(state: AppHandle, pid: u32, port: u16) {
 
 // --- Main Sync Loop ---
 
+/// After this time a file is read again, even if its size and date are the same.
+const REREAD: &str = "168h";
+
+/// A folder name for a path. Two copies run at once, and one store cannot serve both.
+fn safe_name(path: &str) -> String {
+    path.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).collect()
+}
+
+/// Bigger pieces are quicker, but all of them wait in memory. A quarter of what is free is enough.
+fn affordable_chunk_mb(transfers: i32, requested_mb: i32) -> i32 {
+    chunk_within(transfers, requested_mb, (crate::win::free_ram_mb() / 4).clamp(128, 1024) as i64)
+}
+
 fn build_copy_args(
     cfg: &AppConfig,
     exclude_path: &Path,
@@ -1265,6 +1274,12 @@ fn build_copy_args(
     rc_port: Option<u16>,
 ) -> Vec<String> {
     let mut args = vec!["copy".into(), local.into(), target.into()];
+    if compare_arg(&cfg.compare_mode) == "--checksum" {
+        // Without this, every run reads every file on the laptop again.
+        let store = exclude_path.with_file_name("checksums").join(safe_name(local));
+        args[1] = format!(":hasher,remote='{}',hashes=md5,max_age={REREAD}:", local.replace('\'', "''"));
+        args.extend(["--cache-dir".into(), store.to_string_lossy().into_owned()]);
+    }
     if let Some(port) = rc_port {
         args.extend(rc_args(port));
     }
@@ -1394,7 +1409,7 @@ fn run_sync_loop(state: AppHandle, dry_run: bool) {
         let _ = fs::remove_file(&log_file);
     }
 
-    let chunk_used = effective_chunk_mb(cfg.transfers, cfg.chunk_size_mb);
+    let chunk_used = affordable_chunk_mb(cfg.transfers, cfg.chunk_size_mb);
     let mut start_idx = 0usize;
     {
         let mut s = state.lock().unwrap();
@@ -1680,10 +1695,6 @@ fn run_sync_loop(state: AppHandle, dry_run: bool) {
                             s.sync.uploading_now = tr_list.len();
                             s.sync.parallelism = cfg.transfers;
                             s.sync.effective_chunk_mb = chunk_used;
-                            s.sync.speed_history.push(current);
-                            if s.sync.speed_history.len() > 60 {
-                                s.sync.speed_history.remove(0);
-                            }
 
                             progress_tick += 1;
                             if track_checkpoint && progress_tick % 4 == 0 {
@@ -2216,7 +2227,7 @@ fn maybe_start_next_folder(
     }
 
     let side_transfers = cfg.transfers.clamp(1, 4);
-    let side_chunk = effective_chunk_mb(side_transfers, chunk_mb);
+    let side_chunk = affordable_chunk_mb(side_transfers, chunk_mb);
     let target = format!("{}:{}", cfg.remote, fm.remote_path.trim_matches('/'));
     let log_file = logs_dir.join("sync_side.jsonl");
     let _ = fs::remove_file(&log_file);
@@ -2514,6 +2525,11 @@ fn add_zip_tree(
 
 // --- Log & RC Stats Parsers ---
 
+/// How fast a file goes now. rclone's "speed" is the mean since the file began.
+pub fn current_speed_of(item: &serde_json::Value) -> f64 {
+    ["speedAvg", "speed"].iter().find_map(|k| item.get(*k)?.as_f64()).unwrap_or(0.0)
+}
+
 fn parse_transferring(stats: &serde_json::Value) -> Vec<TransferItem> {
     let mut out = Vec::new();
     let Some(arr) = stats.get("transferring").and_then(|v| v.as_array()) else {
@@ -2525,7 +2541,7 @@ fn parse_transferring(stats: &serde_json::Value) -> Vec<TransferItem> {
             size: item.get("size").and_then(|v| v.as_i64()).unwrap_or(0),
             bytes: item.get("bytes").and_then(|v| v.as_i64()).unwrap_or(0),
             percentage: item.get("percentage").and_then(|v| v.as_f64()).unwrap_or(0.0),
-            speed: item.get("speed").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            speed: current_speed_of(item),
         });
     }
     out
@@ -3250,7 +3266,7 @@ fn run_reupload(state: AppHandle, jobs: HashMap<String, Vec<String>>) {
     };
     let transfers = if main_busy { cfg.transfers.min(4) } else { cfg.transfers };
     let chunk_mb = if main_busy { cfg.chunk_size_mb.min(64) } else { cfg.chunk_size_mb };
-    let chunk_used = effective_chunk_mb(transfers, chunk_mb);
+    let chunk_used = affordable_chunk_mb(transfers, chunk_mb);
 
     for (local_root, files) in jobs {
         let Some(remote_path) = cfg

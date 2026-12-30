@@ -289,11 +289,36 @@ pub struct MountState {
     pub rc_port: Option<u16>,
     /// Files pasted into the drive letter that are not on Drive yet.
     pub pending: Vec<PendingUpload>,
+    /// All bytes that this rclone has moved, when it was asked last.
+    pub rc_total: Option<i64>,
+    pub meter: Meter,
+}
+
+/// Turns bytes that are counted now and then into a steady speed.
+#[derive(Debug, Clone, Default)]
+pub struct Meter {
+    at: Option<Instant>,
+    pub speed: f64,
+}
+
+impl Meter {
+    pub fn add(&mut self, bytes: i64) {
+        let past = self.at.replace(Instant::now()).map_or(0.0, |t| t.elapsed().as_secs_f64());
+        if past > 0.0 {
+            self.speed = (self.speed + bytes.max(0) as f64 / past) / 2.0;
+            // Halving never ends.
+            if bytes == 0 && self.speed < 16_384.0 {
+                self.speed = 0.0;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PendingUpload {
     pub name: String,
+    /// Where it is in the cache, with `/`. Two folders can hold the same name.
+    pub path: String,
     pub size: i64,
     pub bytes: i64,
     pub speed: f64,
@@ -312,6 +337,8 @@ impl Default for MountState {
             pid: None,
             rc_port: None,
             pending: Vec::new(),
+            rc_total: None,
+            meter: Meter::default(),
         }
     }
 }
@@ -424,6 +451,7 @@ pub struct SharedState {
     pub rate_bytes: i64,
     pub rate_at: Option<Instant>,
     pub last_current_speed: f64,
+    charting: bool,
     pub last_skip_log_at: Option<Instant>,
     pub last_progress_log_checks: i64,
     pub last_progress_log_transfers: i64,
@@ -537,6 +565,7 @@ impl SharedState {
             rate_bytes: -1,
             rate_at: None,
             last_current_speed: 0.0,
+            charting: false,
             last_skip_log_at: None,
             last_progress_log_checks: -1,
             last_progress_log_transfers: -1,
@@ -829,6 +858,32 @@ impl SharedState {
         if let Ok(json) = serde_json::to_string(&payload) {
             let _ = fs::write(&self.paths.summary_path, json.as_bytes());
         }
+    }
+
+    /// Whether anything is on its way to Drive: a copy, edited files, or files from the drive letter.
+    pub fn is_sending(&self) -> bool {
+        self.sync.running || self.changes.sending > 0 || !self.mount.pending.is_empty()
+    }
+
+    /// The speed of all of them together.
+    pub fn upload_speed(&self) -> f64 {
+        let copy = if self.sync.running { self.sync.current_speed } else { 0.0 };
+        copy + self.changes.meter.speed + self.mount.meter.speed
+    }
+
+    /// Adds a point to the speed chart. It shows one stretch of sending, and ends at zero.
+    pub fn chart_speed(&mut self) {
+        let (speed, sending) = (self.upload_speed(), self.is_sending());
+        if sending && !std::mem::replace(&mut self.charting, true) {
+            self.sync.speed_history.clear();
+        }
+        if !self.charting {
+            return;
+        }
+        self.charting = sending || speed > 0.0;
+        self.sync.speed_history.push(speed);
+        let extra = self.sync.speed_history.len().saturating_sub(60);
+        self.sync.speed_history.drain(..extra);
     }
 
     pub fn update_current_speed(&mut self, session_bytes: i64, live_tr_speed: f64) -> f64 {
