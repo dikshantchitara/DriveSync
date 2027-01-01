@@ -3,9 +3,9 @@
 
 A native Windows app written in Rust. It needs neither .NET nor WebView2.
 
-DriveSync-Setup.exe installs it, with shortcuts and an entry under Installed apps.
-DriveSync.exe is the same program without installing: run it from anywhere.
-Either one is the only file needed. rclone is inside.
+Run DriveSync.exe from anywhere. It is the only file needed. rclone is inside.
+DriveSync-Setup.exe, in the releases on GitHub, installs it with shortcuts
+and an uninstaller.
 
 Signature: ~DC27 (Dikshant Chitara)
 GitHub:    https://github.com/dikshantchitara
