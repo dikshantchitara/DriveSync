@@ -39,3 +39,4 @@ bower_components/**
 .tox/**
 .gradle/**
 .dart_tool/**
+/ollama/**
