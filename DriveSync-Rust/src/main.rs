@@ -15,6 +15,7 @@ mod sync_tests;
 mod theme;
 mod tray;
 mod ui;
+mod update;
 mod watcher;
 mod win;
 

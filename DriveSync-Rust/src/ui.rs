@@ -14,6 +14,7 @@ use crate::theme::{
     rise, semibold, Btn, Palette, ThemeKind, Tone,
 };
 use crate::tray::TrayController;
+use crate::update::Newer;
 use crate::watcher::WatcherHandle;
 use crate::win::{animations_enabled, set_autostart, set_scheduled_task, style_window_frame};
 use eframe::egui;
@@ -193,6 +194,8 @@ pub struct DriveSyncApp {
     palette_open: bool,
     palette_query: String,
     palette_index: usize,
+    /// The newer version that was found, and percent while it is being fetched.
+    update: Arc<Mutex<(Option<Newer>, u64)>>,
     modal: Option<Modal>,
     /// Kept while a closing dialog fades out.
     last_modal: Modal,
@@ -295,6 +298,7 @@ impl DriveSyncApp {
             palette_open: false,
             palette_query: String::new(),
             palette_index: 0,
+            update: Arc::new(Mutex::new((None, 0))),
             modal: None,
             last_modal: Modal::About,
             picked_folder: Arc::new(Mutex::new(None)),

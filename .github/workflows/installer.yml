@@ -1,10 +1,10 @@
-# Builds the setup file around the app of a release, tries it on a clean Windows and adds it to that release.
+# Pushing a tag such as v2.2.0 makes a release of dist/DriveSync.exe and RELEASE.md. The setup is built around
+# that exe and tried on a clean Windows first. A change of the setup alone renews it in the latest release.
 name: Installer
 
 on:
-  release:
-    types: [published]
   push:
+    tags: ["v*"]
     branches: [main]
     paths: [installer/**, .github/workflows/installer.yml]
 
@@ -21,7 +21,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      TAG: ${{ github.event.release.tag_name }}
+      TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -50,5 +50,9 @@ jobs:
 
       - name: Publish
         run: |
-          gh release upload $env:TAG DriveSync-Setup.exe --clobber
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            gh release create $env:TAG DriveSync-Setup.exe app/DriveSync.exe --title "DriveSync $($env:TAG.Trim('v'))" --notes-file RELEASE.md --verify-tag
+          } else {
+            gh release upload $env:TAG DriveSync-Setup.exe --clobber
+          }
           if ($LASTEXITCODE) { exit 1 }

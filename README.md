@@ -37,7 +37,7 @@ DriveSync copies folders from a Windows laptop to Google Drive, one way. It is a
 
 ## Sharing it
 
-Get [`DriveSync-Setup.exe`](https://github.com/dikshantchitara/DriveSync/releases/latest/download/DriveSync-Setup.exe). It installs DriveSync for the current user, without administrator rights, with shortcuts in the start menu and on the desktop. A copy that is already used is updated where it is, with its settings. Remove it under **Installed apps**: settings and logs only go if you tick them, and files that have not reached Drive yet always stay. `DriveSync.exe` is the same program without installing it.
+Get [`DriveSync-Setup.exe`](https://github.com/dikshantchitara/DriveSync/releases/latest/download/DriveSync-Setup.exe). It installs DriveSync for the current user, without administrator rights, with shortcuts in the start menu and on the desktop. A copy that is already used is updated where it is, with its settings. Remove it under **Installed apps**: settings and logs only go if you tick them, and files that have not reached Drive yet always stay. Running the setup again offers to repair or uninstall DriveSync, and **Check for updates** in Settings installs a newer version. `DriveSync.exe` is the same program without installing it.
 
 Either file is all that is needed. It carries `rclone` and unpacks it at the first start, and it holds no account, client or setting of the person who built it. Its files go to `%LOCALAPPDATA%\DriveSync`.
 
@@ -85,7 +85,7 @@ This runs `cargo test`, compiles `target\release\DriveSync.exe`, and outputs:
 dist\DriveSync.exe
 ```
 
-The setup is built by GitHub: when a release is published, or after a change in `installer`, `.github/workflows/installer.yml` wraps the `dist\DriveSync.exe` of that release, installs, updates and removes it on a clean Windows, and adds `DriveSync-Setup.exe` to the release.
+The setup is built by GitHub: pushing a tag such as `v2.2.0` wraps `dist\DriveSync.exe` in a setup, installs, starts, repairs, updates and removes it on a clean Windows, and publishes both files with the text in `RELEASE.md`. A change in `installer` alone renews the setup of the latest release.
 
 ---
 
@@ -98,6 +98,7 @@ The setup is built by GitHub: when a release is published, or after a change in 
 │   ├── main.rs          # Entry point, CLI flags, mutex, startup orchestration
 │   ├── config.rs        # Portable paths, config.json compatibility, exclude rules
 │   ├── state.rs         # Shared state, checkpoints, history, summary, logs
+│   ├── update.rs        # Looks for a newer version and starts its setup
 │   ├── install.rs       # Installs, updates and removes the app
 │   ├── win.rs           # Window frame colours, metered network, processes, registry, tasks
 │   ├── logo.rs          # Custom geometric DriveSync vector & raster logo
@@ -113,6 +114,7 @@ The setup is built by GitHub: when a release is published, or after a change in 
 │   ├── ui.rs            # Window, navigation, dialogs, Ctrl+K
 │   ├── ui/              # One file per page
 │   └── sync_tests.rs    # End-to-end sync tests with a real rclone.exe
+├── RELEASE.md           # What is new, for the next release
 ├── installer/           # Setup and uninstaller (NSIS), and their test
 ├── build-portable.ps1   # Test & release packager outputting dist\DriveSync.exe
 └── exclude.txt          # Default rclone exclusion patterns

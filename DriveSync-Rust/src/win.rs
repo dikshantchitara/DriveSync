@@ -17,8 +17,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegDeleteTreeW, RegDeleteValueW, RegSetKeyValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+    RegCloseKey, RegDeleteTreeW, RegDeleteValueW, RegSetKeyValueW, RegGetValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RRF_RT_REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -466,6 +466,15 @@ pub fn write_user_text(key: &str, name: &str, text: &str) {
     unsafe {
         RegSetKeyValueW(HKEY_CURRENT_USER, to_wide(key).as_ptr(), to_wide(name).as_ptr(), REG_SZ, value.as_ptr().cast(), (value.len() * 2) as u32);
     }
+}
+
+pub fn read_user_text(key: &str, name: &str) -> Option<String> {
+    let mut text = [0u16; 1024];
+    let mut size = std::mem::size_of_val(&text) as u32;
+    let code = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, to_wide(key).as_ptr(), to_wide(name).as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), text.as_mut_ptr().cast(), &mut size)
+    };
+    (code == 0).then(|| from_wide(&text))
 }
 
 pub fn delete_user_key(key: &str) {

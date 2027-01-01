@@ -12,6 +12,13 @@ const EXE: &str = "DriveSync.exe";
 const ENTRY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\DriveSync";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Whether this exe is the one that Windows lists as installed.
+pub fn is_installed() -> bool {
+    let place = crate::win::read_user_text(ENTRY, "InstallLocation");
+    let own = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.to_string_lossy().into_owned()));
+    place.zip(own).is_some_and(|(p, o)| p.trim_end_matches('\\').eq_ignore_ascii_case(&o))
+}
+
 /// Whether the exe has the name of an installer. Browsers number a file that was downloaded twice.
 pub fn is_setup() -> bool {
     std::env::current_exe().is_ok_and(|p| names_a_setup(&p))

@@ -1,7 +1,8 @@
 use super::DriveSyncApp;
 use crate::config::{buffer_mb_for, effective_chunk_mb};
-use crate::state::ToastKind;
-use crate::theme::{button, heading, icon, note, pair, panel, segments, setting, switch, Btn, Palette, ThemeKind};
+use crate::state::{run_task, ToastKind};
+use crate::theme::{button, heading, icon, note, pair, panel, segments, setting, switch, wait_button, Btn, Palette, ThemeKind};
+use crate::{install, update};
 use crate::win::create_shortcuts;
 use eframe::egui;
 use egui::DragValue;
@@ -150,6 +151,7 @@ impl DriveSyncApp {
                 self.save_theme(kind);
             }
         });
+        self.draw_update(ui, p);
         setting(ui, p, "Desktop shortcut", "", |ui| {
             if button(ui, p, Btn::Plain, icon::ADD, "Create").clicked() {
                 match std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| create_shortcuts(&exe)) {
@@ -159,5 +161,52 @@ impl DriveSyncApp {
             }
         });
         note(ui, p, &format!("Memory in use: {app_ram:.0} MB for this window, {rclone_ram:.0} MB for copying."));
+    }
+
+    fn draw_update(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let (found, percent) = self.update.lock().unwrap().clone();
+        let busy = self.state.lock().unwrap().busy.contains("update");
+        let name = concat!("Version ", env!("CARGO_PKG_VERSION"));
+        let Some(new) = found else {
+            setting(ui, p, name, "Asks GitHub, and sends nothing about you or your files.", |ui| {
+                if wait_button(ui, p, Btn::Plain, icon::REFRESH, "Check for updates", "Asking GitHub", busy).clicked() {
+                    let place = self.update.clone();
+                    run_task(&self.state, "update", move |_| match update::check() {
+                        Ok(None) => ("This is the newest version", String::new(), ToastKind::Ok),
+                        Ok(Some(new)) => {
+                            let version = new.version.clone();
+                            *place.lock().unwrap() = (Some(new), 0);
+                            ("There is a newer version", format!("Press Update to install version {version}."), ToastKind::Ok)
+                        }
+                        Err(why) => ("Could not look for updates", why, ToastKind::Bad),
+                    });
+                }
+            });
+            return;
+        };
+        let help = format!("Version {} is ready, {} MB. DriveSync closes and opens again. Your settings stay.", new.version, new.size >> 20);
+        setting(ui, p, name, &help, |ui| {
+            if wait_button(ui, p, Btn::Go, icon::DOWNLOAD, "Update", &format!("Downloading {percent}%"), busy).clicked() {
+                let place = self.update.clone();
+                run_task(&self.state, "update", move |state| {
+                    let copying = || state.lock().unwrap().sync.running;
+                    let work = || {
+                        let wait = "A copy is running. Update when it has ended, or pause it first.";
+                        if copying() {
+                            return Err(wait.to_string());
+                        }
+                        let setup = update::fetch(&new, |percent| place.lock().unwrap().1 = percent)?;
+                        if copying() {
+                            return Err(wait.to_string());
+                        }
+                        update::start(&setup, &new, install::is_installed())
+                    };
+                    match work() {
+                        Ok(()) => ("The setup is running", String::new(), ToastKind::Ok),
+                        Err(why) => ("Could not update", why, ToastKind::Bad),
+                    }
+                });
+            }
+        });
     }
 }

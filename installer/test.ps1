@@ -34,6 +34,15 @@ $data = "$env:LOCALAPPDATA\$app"
 '--- on a clean PC'
 Setup "$app-Setup.exe"
 Check-Installed $dir
+Set-Content "$dir\$app.exe" 'damaged'
+Remove-Item $links
+Setup "$app-Setup.exe"
+'--- repaired'
+Check-Installed $dir
+$p = Start-Process "$dir\$app.exe" '--headless' -PassThru
+for ($i = 0; $i -lt 60 -and !$state; $i++) { Start-Sleep 1; $state = Invoke-RestMethod http://127.0.0.1:48219/api/state -TimeoutSec 2 -ErrorAction SilentlyContinue }
+Check 'the app runs and answers' ($null -ne $state.sync -and !$p.HasExited)
+Check 'it unpacked rclone' ((& "$data\rclone.exe" version | Out-String) -match 'rclone v')
 Check 'it does not start with Windows unasked' (!(Get-ItemProperty $run).$app)
 New-Item "$data\logs", "$data\vfs-cache" -ItemType Directory -Force | Out-Null
 Set-Content "$data\config.json" '{}'
